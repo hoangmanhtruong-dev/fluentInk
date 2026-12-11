@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../FluentInk.PdfEngine/FluentInk.PdfEngine.csproj" />
+    <ProjectReference Include="../../FluentInk.InkEngine/FluentInk.InkEngine.csproj" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,4 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
+  <ItemGroup><Compile Include="../../FluentInk.UI/Commerce/PremiumEntitlement.cs" Link="PremiumEntitlement.cs" /></ItemGroup>
+</Project>

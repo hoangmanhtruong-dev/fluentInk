@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <Version>0.5.0</Version>
+    <OutputType>WinExe</OutputType><UseWPF>true</UseWPF>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../FluentInk.InkEngine/FluentInk.InkEngine.csproj" />
+    <ProjectReference Include="..\FluentInk.PdfEngine\FluentInk.PdfEngine.csproj" />
+  </ItemGroup>
+</Project>
