@@ -26,5 +26,21 @@ $fixture = Join-Path $env:TEMP "FluentInk-Pdf-100"
 New-Item -ItemType Directory -Force $fixture | Out-Null
 python tools/VerifyPdf/verify.py "$fixture/source.pdf" --images
 dotnet run --project tools/VerifyPdf -c Release -- "$fixture/source.pdf" "$fixture/exported.pdf"
-python tools/VerifyPdf/verify.py "$fixture/source.pdf" "$fixture/exported.pdf"
+python tools/VerifyPdf/verify.py "$fixture/source.pdf" "$fixture/exported.pdf" --summary "$fixture/exported.summary.pdf"
+dotnet run --project tools/VerifyRecovery -c Release -- --writing
 ```
+
+Trong bản 0.6, bộ kiểm thử tóm tắt đối chiếu nhãn và mục lục theo trang dự án **1, 25, 50, 51, 76, 102**.
+Trang 51 là trang A4 đã chèn có mực. Cả sáu vùng dạ quang giữ alpha 0,6, sáu nét bút giữ dạng vector. Từng vùng
+ảnh từ PDF nguồn, kể cả các trang có CropBox lệch và xoay, được kiểm tra bằng dấu màu đặt trong bộ mẫu.
+
+### Kiểm thử lớp
+
+```powershell
+dotnet run --project tools/VerifyRecovery -c Release -- --layers "$fixture/source.pdf" "$fixture/layer-test"
+python tools/VerifyPdf/verify.py "$fixture/source.pdf" "$fixture/layer-test/documents/visible-layers.pdf" --layers
+```
+
+Dự án 100 trang giữ nguyên PDF nguồn, tên lớp, lớp đang viết và nét ở lớp ẩn sau khi đóng rồi mở lại. Bản xuất
+giữ các stream nội dung gốc của 100 trang và chỉ có nét lớp đang hiện ở trang 1 và 100. Bản tóm tắt cũng chỉ
+có hai trang nguồn này.

@@ -27,7 +27,7 @@ internal sealed partial class Workspace
         public string Caption => $"Trang {Index + 1}";
         public string Detail =>
             Sheet.Bookmark ?? (Sheet.SourceIndex == null ? "Trang A4 chèn" : "");
-        public string InkStatus => Sheet.Ink is { Count: > 0 } ? "Có ghi chú" : "";
+        public string InkStatus => Sheet.Ink is { VisibleCount: > 0 } ? "Có ghi chú" : "";
     }
 
     private sealed record ThumbnailRequest(Image Image, CancellationTokenSource Cancellation);
@@ -189,7 +189,7 @@ internal sealed partial class Workspace
                 _pdfFilter switch
                 {
                     PdfPageFilter.Bookmarks => row.Sheet.Bookmark != null,
-                    PdfPageFilter.Annotated => row.Sheet.Ink is { Count: > 0 },
+                    PdfPageFilter.Annotated => row.Sheet.Ink is { VisibleCount: > 0 },
                     _ => true,
                 }
             )
@@ -228,7 +228,7 @@ internal sealed partial class Workspace
         if (
             _pdfPageList?.ItemsSource is PdfPageRow[] rows
             && _pdfFilter == PdfPageFilter.Annotated
-            && (sheet.Ink is { Count: > 0 }) != rows.Any(row => row.Sheet == sheet)
+            && (sheet.Ink is { VisibleCount: > 0 }) != rows.Any(row => row.Sheet == sheet)
         )
             ApplyPdfFilter();
     }

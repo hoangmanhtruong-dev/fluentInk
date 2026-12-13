@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Text;
 using FluentInk.InkEngine;
 using FluentInk.PdfEngine;
@@ -16,7 +15,29 @@ internal static partial class Program
     private static void Main(string[] args)
     {
         Console.OutputEncoding = Encoding.UTF8;
-        if (args is ["--pen" or "--png"])
+        if (args is ["--lock"] or ["--lock", _])
+        {
+            var root = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(),
+                "FluentInk-lock-" + Guid.NewGuid().ToString("N"))).FullName;
+            if (args.Length == 2)
+                File.WriteAllText(Path.Combine(root, "source-path.txt"), Path.GetFullPath(args[1]));
+            VerifyMode("lock-writer", root);
+            VerifyMode("lock-reader", root);
+            return;
+        }
+        if (args is ["--layers", var source, var output])
+        {
+            string root = Directory.CreateDirectory(Path.GetFullPath(output)).FullName;
+            File.WriteAllText(Path.Combine(root, "layer-source.txt"), Path.GetFullPath(source));
+            VerifyMode("layers", root);
+            return;
+        }
+        if (args is ["--templates", var templateOutput])
+        {
+            VerifyMode("templates", Directory.CreateDirectory(Path.GetFullPath(templateOutput)).FullName);
+            return;
+        }
+        if (args is ["--pen" or "--png" or "--library" or "--writing" or "--profile" or "--gestures" or "--templates"])
         {
             string mode = args[0][2..];
             var root = Path.Combine(
@@ -24,14 +45,7 @@ internal static partial class Program
                 "FluentInk-" + mode + "-" + Guid.NewGuid().ToString("N")
             );
             Directory.CreateDirectory(root);
-            using var test = Launch(mode, root);
-            test.WaitForExit(30_000);
-            if (!test.HasExited)
-            {
-                test.Kill();
-                throw new TimeoutException($"{mode} test did not finish.");
-            }
-            Check(test.ExitCode == 0, $"{mode} tests");
+            VerifyMode(mode, root);
             return;
         }
         if (args.Length == 0)
@@ -40,6 +54,17 @@ internal static partial class Program
             return;
         }
         RunWorkspace(args[0], args[1], args.Length > 2 ? int.Parse(args[2]) : 0);
+    }
+
+    private static void VerifyMode(string mode, string root)
+    {
+        using var test = Launch(mode, root);
+        if (!test.WaitForExit(60_000))
+        {
+            test.Kill();
+            throw new TimeoutException($"{mode} test did not finish.");
+        }
+        Check(test.ExitCode == 0, $"{mode} tests");
     }
 
     private static async Task Verify()
@@ -75,48 +100,9 @@ internal static partial class Program
                 )
                     File.WriteAllText(file, "interrupted checkpoint");
             using var reader = Launch("reader", root, corrupt ? 2 : 5);
-            var prompts = new HashSet<nint>();
             try
             {
-                await Until(
-                    () =>
-                    {
-                        EnumWindows(
-                            (hwnd, _) =>
-                            {
-                                GetWindowThreadProcessId(hwnd, out var process);
-                                var title = new StringBuilder(100);
-                                if (
-                                    process != (uint)reader.Id
-                                    || GetWindowText(hwnd, title, title.Capacity) == 0
-                                )
-                                    return true;
-                                if (title.ToString() != "Khôi phục FluentInk")
-                                    return true;
-                                nint button = GetDlgItem(hwnd, 6); // Yes for unclean recovery
-                                int command = button == 0 ? 1 : 6; // OK for backup confirmation
-                                if (command == 1)
-                                {
-                                    button = GetDlgItem(hwnd, 1);
-                                    if (button == 0)
-                                    {
-                                        command = 2;
-                                        button = GetDlgItem(hwnd, command);
-                                    }
-                                }
-                                if (command == 6)
-                                    prompts.Add(hwnd);
-                                if (button != 0)
-                                    PostMessage(hwnd, 0x111, command, button);
-                                return true;
-                            },
-                            0
-                        );
-                        return File.Exists(Path.Combine(root, "verified"));
-                    },
-                    reader
-                );
-                Check(prompts.Count == 2, "Both unclean documents asked before opening");
+                await Until(() => File.Exists(Path.Combine(root, "verified")), reader);
                 await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
                 Check(reader.ExitCode == 0, "Recovery process exited normally");
                 Console.WriteLine(
@@ -186,8 +172,631 @@ internal static partial class Program
                 object? Field(string name) => type.GetField(name, fields)!.GetValue(workspace);
                 Task Invoke(string name, params object[] arguments) =>
                     (Task)type.GetMethod(name, fields)!.Invoke(workspace, arguments)!;
+                if (mode == "reader")
+                {
+                    int recoveryPrompts = 0;
+                    var handled = new HashSet<Windows.UI.Xaml.Controls.ContentDialog>();
+                    await Until(() =>
+                    {
+                        if (Field("_activeNotice") is Windows.UI.Xaml.Controls.ContentDialog notice
+                            && !handled.Contains(notice))
+                        {
+                            var button = FindNoticeButton(notice,
+                                notice.PrimaryButtonText == "Khôi phục" ? "PrimaryButton" : "CloseButton");
+                            if (button == null || !button.IsEnabled)
+                                return false;
+                            handled.Add(notice);
+                            if (notice.PrimaryButtonText == "Khôi phục")
+                                recoveryPrompts++;
+                            var peer = new Windows.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button);
+                            var invoke = (Windows.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(
+                                Windows.UI.Xaml.Automation.Peers.PatternInterface.Invoke);
+                            invoke.Invoke();
+                        }
+                        return Field("_busy") is false;
+                    });
+                    Check(recoveryPrompts == 2, "Both unclean documents asked before opening");
+                }
                 await Until(() => Field("_busy") is false);
                 var ink = (InkDocument)Field("_document")!;
+                if (mode is "lock-writer" or "lock-reader")
+                {
+                    await VerifyProtection(mode == "lock-writer");
+                    window.Close();
+                    return;
+                }
+
+                async Task VerifyProtection(bool writer)
+                {
+                    const string testPin = "734590128463";
+                    var folder = Directory.CreateDirectory(Path.Combine(root, "files")).FullName;
+                    var notebook = Path.Combine(folder, "notebook-locked.fink");
+                    var project = Path.Combine(folder, "project-locked.fink");
+                    var original = Path.Combine(folder, "notebook-original.fink");
+                    var sourceReference = Path.Combine(root, "source-path.txt");
+                    string pdf = File.Exists(sourceReference) ? File.ReadAllText(sourceReference) : Path.Combine(folder, "source.pdf");
+                    var premium = Field("_premium")!;
+                    premium.GetType().GetProperty("IsOwned")!.SetValue(premium, true);
+                    if (writer)
+                    {
+                        if (!File.Exists(pdf))
+                            PdfExport.SaveCanvas(pdf, [new("Trang 1", new Rect(0, 0, 400, 225), [])]);
+                        ink.Add(Strokes(2, 10));
+                        await Invoke("Write", original);
+                        await Invoke("SaveLockedCopy", notebook, FinkProtection.Create(testPin));
+                        ink.Add(Strokes(1, 65));
+                        await VerifyProtectedDraft("WriteNotebookDraft", "_notebookDraft");
+                        await Invoke("Write", notebook);
+                        Check(!FinkProtection.IsProtected(original), "Existing unprotected notebook remains a separate copy");
+                        await Invoke("OpenPdf", pdf);
+                        ((InkDocument)Field("_document")!).Add(Strokes(2, 10));
+                        await Invoke("SaveLockedCopy", project, FinkProtection.Create(testPin));
+                        ((InkDocument)Field("_document")!).Add(Strokes(1, 65));
+                        await VerifyProtectedDraft("WritePdfDraft", "_pdfDraft");
+                        await Invoke("SavePdfProject", false);
+                        Check(Directory.GetFiles(Path.Combine(folder, ".fluentink-history"), "*.fink",
+                            SearchOption.AllDirectories) is { Length: 2 } versions
+                            && versions.All(FinkProtection.IsProtected), "Both version history backups remain encrypted");
+                        return;
+                    }
+
+                    foreach (var path in new[] { notebook, project })
+                    {
+                        Check(FinkProtection.IsProtected(path), "Protected file persisted after process exit");
+                        try
+                        {
+                            using var wrong = FinkProtection.Unlock(path, "00000000");
+                            throw new InvalidOperationException("Wrong PIN unlocked a protected document.");
+                        }
+                        catch (System.Security.Cryptography.CryptographicException)
+                        {
+                            Check(true, "Wrong PIN rejected");
+                        }
+                    }
+                    await Invoke("OpenNotebookFile", notebook, FinkProtection.Unlock(notebook, testPin));
+                    Check(((InkDocument)Field("_document")!).Count == 3, "New process opens encrypted notebook and restores all ink");
+                    await Invoke("OpenPdfProjectWithProtection", project, false, FinkProtection.Unlock(project, testPin));
+                    using var originalPdf = await PdfSource.OpenAsync(pdf);
+                    Check(((InkDocument)Field("_document")!).Count == 3
+                        && ((PdfSource)Field("_pdf")!).PageCount == originalPdf.PageCount,
+                        $"New process opens encrypted PDF project: {originalPdf.PageCount} source pages and all ink");
+                    var asset = (PdfProjectAsset)Field("_pdfProjectAsset")!;
+                    Check(FinkProtection.IsProtected(asset.SourcePath), "PDF working cache contains encrypted bytes");
+                    using (var embedded = asset.OpenRead())
+                    using (var source = File.OpenRead(pdf))
+                        Check(System.Security.Cryptography.SHA256.HashData(embedded).SequenceEqual(
+                            System.Security.Cryptography.SHA256.HashData(source)), "Unlocked source PDF is byte-identical");
+                    var exported = Path.Combine(folder, "exported.pdf");
+                    await Invoke("WriteAnnotatedPdf", exported);
+                    using var export = await PdfSource.OpenAsync(exported);
+                    Check(export.PageCount == originalPdf.PageCount, "Unlocked PDF project still exports annotated PDF");
+
+                    string tampered = Path.Combine(folder, "tampered.fink");
+                    byte[] bytes = File.ReadAllBytes(notebook);
+                    bytes[^30] ^= 0x40;
+                    File.WriteAllBytes(tampered, bytes);
+                    using var known = FinkProtection.Unlock(tampered, testPin);
+                    try
+                    {
+                        await FinkFile.ReadAsync(tampered, known);
+                        throw new InvalidOperationException("Modified ciphertext was accepted.");
+                    }
+                    catch (System.Security.Cryptography.CryptographicException)
+                    {
+                        Check(true, "Authenticated reader rejects modified ciphertext");
+                    }
+
+                    async Task VerifyProtectedDraft(string method, string field)
+                    {
+                        await Invoke(method, true);
+                        var draft = Field(field)!;
+                        string path = (string)draft.GetType().GetProperty("Path")!.GetValue(draft)!;
+                        Check(FinkProtection.IsProtected(path), "Draft checkpoint contains encrypted bytes");
+                    }
+                }
+                if (mode == "templates")
+                {
+                    await VerifyTemplates();
+                    window.Close();
+                    return;
+                }
+
+                async Task VerifyTemplates()
+                {
+                    var files = Directory.CreateDirectory(Path.Combine(root, "documents")).FullName;
+                    object? Call(string name, params object[] arguments) =>
+                        type.GetMethod(name, fields)!.Invoke(workspace, arguments);
+                    void VerifyPlacement(InkDocument document, string label)
+                    {
+                        type.GetField("_zoom", fields)!.SetValue(workspace, 1d);
+                        Call("SetTemplateSnap", true);
+                        Call("BeginTemplate", InkTemplateKind.Arrow);
+                        Check(Field("_templateKind") is InkTemplateKind.Arrow, $"{label}: opens placement mode");
+                        Call("CancelTemplate");
+                        Check(document.Count == 0 && Field("_templateKind") == null, $"{label}: cancel leaves no ink");
+                        document.Layers.Create("Hình mẫu");
+                        Call("CommitTemplate", InkTemplateKind.Arrow, new Point(35, 45), new Point(93, 76));
+                        var shaft = document.All.First().Value.GetInkPoints();
+                        Check(shaft[0].Position == new Point(32, 48) && shaft[1].Position == new Point(96, 80),
+                            $"{label}: arrow endpoints snap to the document grid");
+                        document.Undo();
+                        Check(document.Count == 0, $"{label}: one Undo removes shaft and arrowhead");
+                        document.Redo();
+                        Check(document.Count == 2, $"{label}: one Redo restores the complete arrow");
+                        Call("SetTemplateSnap", false);
+                        var origin = new Point(123, 101);
+                        Call("CommitTemplate", InkTemplateKind.Frame, origin, new Point(190, 148));
+                        Check(document.All.Last().Value.GetInkPoints()[0].Position == origin,
+                            $"{label}: disabling snap preserves the exact position");
+                        Call("CommitTemplate", InkTemplateKind.Check, new Point(220, 80), new Point(265, 130));
+                        Call("CommitTemplate", InkTemplateKind.Star, new Point(280, 80), new Point(330, 136));
+                        Call("SetTemplateSnap", true);
+                        Call("CommitTemplate", InkTemplateKind.DotGrid, new Point(37, 163), new Point(97, 225));
+                        Check(document.Count == 30 && document.All.All(item => item.Layer == 1)
+                            && document.All.Skip(5).All(item =>
+                            {
+                                var point = item.Value.GetInkPoints()[0].Position;
+                                return point.X % 16 == 0 && point.Y % 16 == 0;
+                            }),
+                            $"{label}: icons and all 25 grid dots are vector strokes on the active layer");
+                        document.Undo();
+                        Check(document.Count == 5, $"{label}: Undo removes the whole dot grid");
+                        document.Redo();
+                        var selected = (System.Collections.IList)Field("_selected")!;
+                        selected.Add(document.All.First());
+                        type.GetField("_dragSelection", fields)!.SetValue(workspace, true);
+                        type.GetField("_gestureStart", fields)!.SetValue(workspace, new Point(40, 50));
+                        var screen = (Point)Call("Screen", new Point(67, 72))!;
+                        Call("MoveSelection", screen);
+                        Call("EndSelection");
+                        var moved = document.All.First().Envelope;
+                        Check(Math.Abs(moved.MinX % 16) < .02 && Math.Abs(moved.MinY % 16) < .02,
+                            $"{label}: dragging a lasso selection snaps its visible bounds");
+                        document.Undo();
+                        Call("ClearSelection");
+                    }
+
+                    VerifyPlacement(ink, "Canvas");
+                    var notebook = Path.Combine(files, "templates.fink");
+                    await Invoke("Write", notebook);
+                    var reopened = await FinkFile.ReadAsync(notebook);
+                    Check(reopened.Strokes.Count == 30 && reopened.LayerIndices!.All(index => index == 1)
+                        && File.Exists(Path.Combine(root, "template-grid.enabled")),
+                        "Notebook preserves all vector templates, and the snap setting is stored locally");
+
+                    var pdf = Path.Combine(files, "source.pdf");
+                    PdfExport.SaveCanvas(pdf, [new("Trang 1", new Rect(0, 0, 400, 225), [])]);
+                    await Invoke("OpenPdf", pdf);
+                    VerifyPlacement((InkDocument)Field("_document")!, "PDF");
+                    var project = Path.Combine(files, "templates-pdf.fink");
+                    type.GetField("_pdfProjectPath", fields)!.SetValue(workspace, project);
+                    await Invoke("SavePdfProject", false);
+                    await Invoke("OpenLibraryDocument", project);
+                    Check(((InkDocument)Field("_document")!).Count == 30, "All PDF stamps survive reopening the project");
+                    await Invoke("WriteAnnotatedPdf", Path.Combine(files, "templates-exported.pdf"));
+                }
+                if (mode == "gestures")
+                {
+                    await VerifyGestures();
+                    window.Close();
+                    return;
+                }
+
+                async Task VerifyGestures()
+                {
+                    var firstPen = Guid.NewGuid();
+                    var secondPen = Guid.NewGuid();
+                    var profiles = new Dictionary<Guid, int> { [firstPen] = 100, [secondPen] = 0 };
+                    object? Call(string name, params object?[] values) =>
+                        type.GetMethod(name, fields)!.Invoke(workspace, values);
+                    void Settings(bool scratch, bool loop, Dictionary<Guid, int> values) =>
+                        Call("SavePenSettings", true, 0, 50, scratch, loop, values);
+                    Settings(false, false, profiles);
+                    var settings = type.GetField("_penSettings", fields)!;
+                    settings.SetValue(workspace, Activator.CreateInstance(settings.FieldType,
+                        false, 0, 50, false, false, new Dictionary<Guid, int>()));
+                    Call("LoadPenSettings");
+                    Check(Call("PressureForPen", firstPen) is 100 && Call("PressureForPen", secondPen) is 0
+                        && Call("PressureForPen", Guid.NewGuid()) is 50 && Call("PressureForPen", (object?)null) is 50,
+                        "Two pen IDs retain independent pressure curves; unknown pens use the default");
+
+                    Exercise(ink, "Canvas");
+                    // Start the PDF test with a clean canvas checkpoint.
+                    ink.Load([]);
+                    var source = Path.Combine(root, "gestures.pdf");
+                    PdfExport.SaveCanvas(source, [new("Trang 1", new Rect(0, 0, 400, 225), [])]);
+                    await Invoke("OpenPdf", source);
+                    Exercise((InkDocument)Field("_document")!, "PDF");
+
+                    void Exercise(InkDocument doc, string label)
+                    {
+                        type.GetField("_zoom", fields)!.SetValue(workspace, 1d);
+                        type.GetField("_strokeUsesPressure", fields)!.SetValue(workspace, true);
+                        var builder = new InkStrokeBuilder();
+                        var pressureSample = builder.CreateStrokeFromInkPoints([
+                            new InkPoint(new Point(20, 280), .25f),
+                            new InkPoint(new Point(40, 280), .25f),
+                        ], Matrix3x2.Identity);
+                        type.GetField("_strokePenId", fields)!.SetValue(workspace, firstPen);
+                        var soft = (InkStroke)Call("ToWorld", pressureSample)!;
+                        type.GetField("_strokePenId", fields)!.SetValue(workspace, secondPen);
+                        var firm = (InkStroke)Call("ToWorld", pressureSample)!;
+                        Check(Math.Abs(soft.GetInkPoints()[0].Pressure - .5f) < .001
+                            && Math.Abs(firm.GetInkPoints()[0].Pressure - .0625f) < .001,
+                            $"{label}: pressure changes when the pen ID changes");
+
+                        var target = builder.CreateStroke([new Point(150, 60), new Point(150, 200)]);
+                        var outside = builder.CreateStroke([new Point(310, 60), new Point(310, 200)]);
+                        doc.Add([target, outside]);
+                        doc.Layers.Create("Ẩn");
+                        doc.Add([target.Clone()]);
+                        Call("ToggleLayerVisibility", (byte)1);
+                        var scratch = builder.CreateStroke([
+                            new Point(80, 90), new Point(130, 95), new Point(235, 100),
+                            new Point(165, 107), new Point(85, 110), new Point(170, 120),
+                            new Point(230, 127), new Point(170, 132), new Point(82, 139),
+                        ]);
+                        var ring = builder.CreateStroke(Enumerable.Range(0, 33).Select(i =>
+                        {
+                            double angle = i * Math.Tau / 32;
+                            return new Point(150 + 70 * Math.Cos(angle), 130 + 95 * Math.Sin(angle));
+                        }).ToArray());
+                        var tinyRing = builder.CreateStroke(Enumerable.Range(0, 17).Select(i =>
+                        {
+                            double angle = i * Math.Tau / 16;
+                            return new Point(150 + 8 * Math.Cos(angle), 130 + 10 * Math.Sin(angle));
+                        }).ToArray());
+
+                        Settings(false, false, profiles);
+                        Commit(scratch);
+                        Check(doc.VisibleCount == 3, $"{label}: disabled scratch is kept as ink");
+                        doc.Undo();
+                        Settings(true, false, profiles);
+                        Commit(scratch);
+                        Check(doc.Count == 2 && doc.VisibleCount == 1,
+                            $"{label}: scratch removes the crossed visible stroke only");
+                        doc.Undo();
+                        Check(doc.Count == 3 && doc.VisibleCount == 2, $"{label}: one Undo reverses a scratch");
+                        doc.Redo();
+                        Check(doc.VisibleCount == 1, $"{label}: Redo reapplies a scratch");
+                        doc.Undo();
+                        Commit(ring);
+                        Check(doc.VisibleCount == 3, $"{label}: circle switch is independent of scratch");
+                        doc.Undo();
+                        Settings(true, true, profiles);
+                        Commit(tinyRing);
+                        Check(doc.VisibleCount == 3, $"{label}: small circles remain ink");
+                        doc.Undo();
+                        Commit(ring);
+                        Check(doc.VisibleCount == 2 && Field("_selected") is System.Collections.IList { Count: 1 },
+                            $"{label}: large enclosing loop selects one visible stroke without adding ink");
+                        var tool = Field("_tool")!.GetType();
+                        Call("Select", Enum.Parse(tool, "Pen"));
+                    }
+
+                    void Commit(InkStroke gesture) => Call("CommitNativeInk", (object)new[] { gesture });
+                }
+                if (mode == "profile")
+                {
+                    await VerifyProfile();
+                    window.Close();
+                    return;
+                }
+
+                async Task VerifyProfile()
+                {
+                    object? Call(string name, params object[] values) =>
+                        type.GetMethod(name, fields | BindingFlags.Public, null,
+                            values.Select(value => value.GetType()).ToArray(), null)!.Invoke(workspace, values);
+
+                    File.WriteAllText(Path.Combine(root, "pen-buttons.disabled"), "");
+                    Call("LoadPenSettings");
+                    Check(Call("WantsPenErase", true, true, false, false) is false,
+                        "Preferences migrate the legacy barrel-button opt-out");
+                    Call("SavePenSettings", true, 80, 100, false, false, new Dictionary<Guid, int>());
+                    var settingsField = type.GetField("_penSettings", fields)!;
+                    settingsField.SetValue(workspace, Activator.CreateInstance(settingsField.FieldType,
+                        false, 0, 50, false, false, new Dictionary<Guid, int>()));
+                    Call("LoadPenSettings");
+                    Check(Call("WantsPenErase", true, true, false, false) is true,
+                        "Saved preferences supersede the legacy opt-out");
+
+                    var builder = new InkStrokeBuilder();
+                    var attributes = new InkDrawingAttributes
+                    {
+                        Color = Windows.UI.Colors.Crimson, Size = new Size(3, 3), FitToCurve = false,
+                    };
+                    builder.SetDefaultDrawingAttributes(attributes);
+                    var local = builder.CreateStrokeFromInkPoints([
+                        new InkPoint(new Point(30, 70), .25f, 3, 5, 100),
+                        new InkPoint(new Point(50, 72), .25f, 3, 5, 150),
+                        new InkPoint(new Point(70, 70), .25f, 3, 5, 200),
+                    ], Matrix3x2.Identity);
+                    var mouse = (InkStroke)Call("ToWorld", local)!;
+                    Check(Math.Abs(mouse.GetInkPoints()[1].Pressure - .25f) < .001,
+                        "Mouse keeps its original pressure");
+                    type.GetField("_strokeUsesPressure", fields)!.SetValue(workspace, true);
+                    var pen = (InkStroke)Call("ToWorld", local)!;
+                    ValidateProfile(pen, "Canvas");
+                    ink.Add([pen]);
+                    var files = Directory.CreateDirectory(Path.Combine(root, "documents")).FullName;
+                    var notebook = Path.Combine(files, "profile.fink");
+                    await Invoke("Write", notebook);
+                    ValidateProfile((await FinkFile.ReadAsync(notebook)).Strokes.Single(), "Reopened canvas");
+                    var corner = builder.CreateStroke([new Point(20, 20), new Point(60, 20), new Point(60, 60)]);
+                    Check(InkStrokeProfile.Apply(corner, 100, 50).GetInkPoints()[1].Position == new Point(60, 20),
+                        "Stabilizer preserves a right-angle corner");
+                    type.GetField("_snap", fields)!.SetValue(workspace, new[] { new Point(30, 70), new Point(70, 70) });
+                    Check(((InkStroke)Call("ToWorld", local)!).GetInkPoints().All(p => p.Position.Y == 70),
+                        "Profile leaves the snapped line straight");
+                    type.GetField("_snap", fields)!.SetValue(workspace, null);
+                    attributes.IgnorePressure = true;
+                    builder.SetDefaultDrawingAttributes(attributes);
+                    var highlighter = builder.CreateStrokeFromInkPoints(local.GetInkPoints(), Matrix3x2.Identity);
+                    Check(Math.Abs(InkStrokeProfile.Apply(highlighter, 80, 100).GetInkPoints()[1].Pressure - .25f) < .001,
+                        "Fixed-pressure nibs are unaffected by sensitivity");
+
+                    var pdf = Path.Combine(files, "source.pdf");
+                    PdfExport.SaveCanvas(pdf, [new("Trang 1", new Rect(0, 0, 400, 225), [])]);
+                    await Invoke("OpenPdf", pdf);
+                    type.GetField("_zoomStrokeUsesPressure", fields)!.SetValue(workspace, true);
+                    type.GetMethod("CommitZoomInk", fields)!.Invoke(workspace, [new[] { local }, new Point(0, 0)]);
+                    var project = Path.Combine(files, "profile-pdf.fink");
+                    type.GetField("_pdfProjectPath", fields)!.SetValue(workspace, project);
+                    await Invoke("SavePdfProject", false);
+                    var (asset, content) = await PdfProjectFile.OpenAsync(project);
+                    using (asset)
+                        ValidateProfile(content.Pages[0].Strokes.Single(), "Reopened PDF project via writing zoom");
+
+                    static void ValidateProfile(InkStroke stroke, string label)
+                    {
+                        var samples = stroke.GetInkPoints();
+                        Check(samples[0].Position == new Point(30, 70) && samples[2].Position == new Point(70, 70)
+                            && samples[1].Position.Y is > 70 and < 71 && Math.Abs(samples[1].Pressure - .5f) < .001
+                            && samples[1].TiltX == 3 && samples[1].TiltY == 5 && samples[1].Timestamp == 150,
+                            $"{label} stabilizes jitter and maps pressure while retaining endpoints, tilt and time");
+                    }
+                }
+                if (mode == "layers")
+                {
+                    await VerifyLayers();
+                    window.Close();
+                    return;
+                }
+
+                async Task VerifyLayers()
+                {
+                    const string Review = "Chấm bài";
+                    var shown = Windows.UI.Color.FromArgb(255, 15, 184, 59);
+                    var hidden = Windows.UI.Color.FromArgb(255, 204, 26, 199);
+                    void Call(string name, params object[] values) =>
+                        type.GetMethod(name, fields)!.Invoke(workspace, values);
+                    InkDocument CurrentInk() => (InkDocument)Field("_document")!;
+                    void Toggle(byte id) => Call("ToggleLayerVisibility", id);
+                    void AddStroke(InkDocument document, Windows.UI.Color color, int y) =>
+                        document.Add([Line(140, y, 250, color)]);
+
+                    var files = Directory.CreateDirectory(Path.Combine(root, "documents")).FullName;
+                    var notebook = Path.Combine(files, "notebook.fink");
+                    AddStroke(ink, shown, 100);
+                    ink.Layers.Create("Lớp 2");
+                    ink.Layers.Rename(1, Review);
+                    AddStroke(ink, hidden, 100);
+                    Toggle(1);
+                    Check(ink.Count == 2 && ink.VisibleCount == 1 && ink.Layers.Active == 0,
+                        "Hiding the writing layer selects another visible layer");
+                    ink.Erase(new Point(155, 100), new Point(235, 100), 6);
+                    ink.FinishErase();
+                    Check(ink.Count == 1 && ink.VisibleCount == 0, "Eraser leaves hidden notebook strokes intact");
+                    ink.Undo();
+                    Toggle(0);
+                    AddStroke(ink, shown, 120);
+                    Check(ink.Count == 2 && ink.Layers.Active == null, "Writing is disabled when every layer is hidden");
+                    Toggle(0);
+                    await Invoke("WriteNotebookDraft", true);
+                    var notebookDraft = (string)Field("_notebookDraft")!.GetType()
+                        .GetProperty("Path")!.GetValue(Field("_notebookDraft"))!;
+                    var notebookCheckpoint = await FinkFile.ReadAsync(notebookDraft);
+                    Check(notebookCheckpoint.Strokes.Count == 2 && !notebookCheckpoint.Layers!.Layers[1].Visible,
+                        "Notebook checkpoint retains hidden strokes and visibility");
+                    await Invoke("Write", notebook);
+                    await Invoke("OpenLibraryDocument", notebook);
+                    ink = CurrentInk();
+                    Check(ink.Count == 2 && ink.VisibleCount == 1 && ink.Layers.Items[1].Name == Review
+                        && !ink.Layers.Items[1].Visible, "Notebook layers and hidden ink survive reopening .fink");
+                    Toggle(1);
+                    Check(ink.VisibleCount == 2 && ink.All.Last().Value.DrawingAttributes.Color == hidden,
+                        "Showing a restored layer reveals its original vector stroke");
+                    await Invoke("Write", notebook);
+
+                    var source = File.ReadAllText(Path.Combine(root, "layer-source.txt"));
+                    var premium = Field("_premium")!;
+                    premium.GetType().GetProperty("IsOwned")!.SetValue(premium, true);
+                    await Invoke("OpenLibraryDocument", source);
+                    Check(((PdfSource)Field("_pdf")!).PageCount == 100, "Workspace opens the 100-page source PDF");
+                    var project = Path.Combine(files, "project.fink");
+                    type.GetField("_pdfProjectPath", fields)!.SetValue(workspace, project);
+                    var first = CurrentInk();
+                    AddStroke(first, shown, 100);
+                    first.Layers.Create(Review);
+                    AddStroke(first, hidden, 220);
+                    await Navigate(49);
+                    Check(ReferenceEquals(CurrentInk().Layers, first.Layers), "PDF pages share the same layer list");
+                    AddStroke(CurrentInk(), hidden, 180);
+                    await Navigate(99);
+                    AddStroke(CurrentInk(), hidden, 200);
+                    Toggle(1);
+                    AddStroke(CurrentInk(), shown, 140);
+                    await Invoke("WritePdfDraft", true);
+                    var pdfDraft = (string)Field("_pdfDraft")!.GetType()
+                        .GetProperty("Path")!.GetValue(Field("_pdfDraft"))!;
+                    var (draftAsset, pdfCheckpoint) = await PdfProjectFile.OpenAsync(pdfDraft);
+                    using (draftAsset)
+                        Check(pdfCheckpoint.Pages[49].LayerIndices!.Single() == 1
+                            && !pdfCheckpoint.Layers!.Layers[1].Visible,
+                            "PDF checkpoint retains data on a hidden layer");
+                    await Invoke("SavePdfProject", false);
+
+                    using (var sourcePdf = File.OpenRead(source))
+                    {
+                        var (asset, content) = await PdfProjectFile.OpenAsync(project);
+                        using (asset)
+                        using (var embedded = File.OpenRead(asset.SourcePath))
+                            Check(content.Pages.Count == 100 && content.Pages[49].LayerIndices!.Single() == 1
+                                && content.Layers!.Layers[1].Name == Review && !content.Layers.Layers[1].Visible
+                                && System.Security.Cryptography.SHA256.HashData(sourcePdf).SequenceEqual(
+                                    System.Security.Cryptography.SHA256.HashData(embedded)),
+                                "Layered project retains hidden ink, names and original 100-page source bytes");
+                    }
+                    await Invoke("OpenLibraryDocument", project);
+                    Check((int)Field("_pdfIndex")! == 99 && CurrentInk().Count == 2 && CurrentInk().VisibleCount == 1,
+                        "Reopened 100-page project retains current page and layer visibility");
+                    await Navigate(49);
+                    Check(CurrentInk().Count == 1 && CurrentInk().VisibleCount == 0,
+                        "A hidden layer is still hidden on a different reopened page");
+                    await Invoke("WriteAnnotatedPdf", Path.Combine(files, "visible-layers.pdf"));
+                    await Invoke("WritePdfSummary", Path.Combine(files, "visible-layers.summary.pdf"));
+                    Toggle(1);
+                    Check(CurrentInk().VisibleCount == 1, "Hidden PDF ink can be revealed after export");
+                    await Invoke("SavePdfProject", false);
+
+                    async Task Navigate(int index)
+                    {
+                        Call("NavigatePdf", index);
+                        await Until(() => Field("_busy") is false && (int)Field("_pdfIndex")! == index);
+                    }
+                }
+                if (mode == "writing")
+                {
+                    void Call(string name, params object[] values) =>
+                        type.GetMethod(name, fields)!.Invoke(workspace, values);
+
+                    Call("ToggleWritingZoom");
+                    await Until(() => Field("_zoomInk") is Windows.UI.Xaml.Controls.InkCanvas { ActualWidth: > 0 });
+                    var canvasOrigin = (Point)Field("_zoomOrigin")!;
+                    CheckZoomStroke(ink, canvasOrigin, "Canvas");
+                    string source = Path.Combine(root, "source.pdf");
+                    PdfExport.SaveCanvas(source, [new("Trang 1", new Rect(0, 0, 400, 225), [])]);
+                    await Invoke("OpenPdf", source);
+                    Check(((Windows.UI.Xaml.Controls.Image)Field("_zoomPdf")!).Source != null,
+                        "Writing zoom shows the current PDF background");
+                    var pdfInk = (InkDocument)Field("_document")!;
+                    CheckZoomStroke(pdfInk, (Point)Field("_zoomOrigin")!, "PDF");
+                    Check(ink.Count == 1, "PDF writing does not modify the suspended canvas");
+                    await Invoke("WritePdfSummary", Path.Combine(root, "summary.pdf"));
+                    using (var summary = await PdfSource.OpenAsync(Path.Combine(root, "summary.pdf")))
+                        Check(summary.PageCount == 1, "PDF strokes from writing zoom are included in the summary");
+                    Call("CloseWritingZoom");
+                    Check(Field("_zoomTiles") == null && Field("_zoomInk") == null,
+                        "Closing writing zoom releases the extra renderer and input surface");
+                    window.Close();
+                    return;
+
+                    void CheckZoomStroke(InkDocument target, Point origin, string label)
+                    {
+                        var local = Line(12, 24, 42, Windows.UI.Colors.RoyalBlue);
+                        Call("CommitZoomInk", new InkStroke[] { local }, origin);
+                        Check(target.Count == 1, $"{label} receives one stroke from the zoom region");
+                        var committed = target.All.Single().Value;
+                        Check(Math.Abs(committed.BoundingRect.X - local.BoundingRect.X - origin.X) < .1
+                            && Math.Abs(committed.BoundingRect.Y - local.BoundingRect.Y - origin.Y) < .1,
+                            $"{label} maps the zoom stroke to the precise document position");
+                        Check(committed.DrawingAttributes.Color == local.DrawingAttributes.Color,
+                            $"{label} retains the pen color");
+                        Call("History", false);
+                        Check(target.Count == 0, $"{label} undoes the zoom stroke as one edit");
+                        Call("History", true);
+                        Check(target.Count == 1, $"{label} redoes the zoom stroke");
+                    }
+                }
+                if (mode == "library")
+                {
+                    await VerifyLibrary();
+                    window.Close();
+                    return;
+                }
+
+                async Task VerifyLibrary()
+                {
+                    var files = Directory.CreateDirectory(Path.Combine(root, "Documents")).FullName;
+                    var notebook = Path.Combine(files, "legacy.fink");
+                    await FinkFile.SaveAsync(notebook, new("Grid", true, 1.5, -40, 25), Strokes(2, 0));
+                    await Invoke("OpenLibraryDocument", notebook);
+                    Check(((InkDocument)Field("_document")!).Count == 2 && (double)Field("_zoom")! == 1.5,
+                        "Library opens legacy v1.1 notebook and its saved view");
+
+                    var premium = Field("_premium")!;
+                    premium.GetType().GetProperty("IsOwned")!.SetValue(premium, true);
+                    var pdf = Path.Combine(files, "source.pdf");
+                    PdfExport.SaveCanvas(pdf, Enumerable.Range(1, 100)
+                        .Select(i => new PdfExport.CanvasPage($"Page {i}", new Rect(0, 0, 400, 225), []))
+                        .ToArray());
+                    var project = Path.Combine(files, "school.fink");
+                    var pages = Enumerable.Range(0, 100).Select(i =>
+                        new PdfProjectPage(i, 400, 225, i == 99 ? "Cuối sổ" : null,
+                            i == 99 ? Strokes(3, 0) : [])).ToArray();
+                    await PdfProjectFile.SaveAsync(project, pdf, new("source.pdf", 99, pages));
+                    SetCamera(2, -105, -44);
+                    await Invoke("OpenLibraryDocument", project);
+                    Check((int)Field("_pdfIndex")! == 99 && ((InkDocument)Field("_document")!).Count == 3,
+                        "100-page project opens directly on page 100 with its ink");
+
+                    SetCamera(2.5, -210, -77);
+                    ((InkDocument)Field("_document")!).Add(Strokes(1, 55));
+                    await Invoke("SavePdfProject", false);
+                    var backup = Directory.GetFiles(Path.Combine(files, ".fluentink-history"), "*.fink",
+                        SearchOption.AllDirectories).Single();
+                    var (asset, prior) = await PdfProjectFile.OpenAsync(backup);
+                    using (asset)
+                        Check(prior.Pages.Count == 100 && prior.Pages[99].Strokes.Count == 3
+                            && File.ReadAllBytes(asset.SourcePath).SequenceEqual(File.ReadAllBytes(pdf)),
+                            "PDF history retains the original source, page count and previous ink");
+
+                    await Invoke("OpenLibraryDocument", notebook);
+                    Check((double)Field("_zoom")! == 2 && (double)Field("_x")! == -105,
+                        "Notebook restores unsaved camera movements");
+                    for (int i = 0; i < 6; i++)
+                        await Invoke("Write", notebook);
+                    Check(Directory.GetFiles(Path.Combine(files, ".fluentink-history"), "*.fink",
+                            SearchOption.AllDirectories).Length == 6,
+                        "Notebook retains five versions alongside the PDF version");
+                    var copy = Path.Combine(files, "restored.fink");
+                    var storeType = type.Assembly.GetType("FluentInk.UI.LibraryStore")!;
+                    storeType.GetMethod("RestoreCopy")!.Invoke(null, [backup, copy]);
+                    await Invoke("OpenLibraryDocument", copy);
+                    Check(((InkDocument)Field("_document")!).Count == 3
+                        && (int)Field("_pdfIndex")! == 99, "Restored copy opens independently");
+                    await Invoke("OpenLibraryDocument", project);
+                    Check(((InkDocument)Field("_document")!).Count == 4
+                        && (int)Field("_pdfIndex")! == 99 && (double)Field("_zoom")! == 2.5
+                        && (double)Field("_y")! == -77, "Current project retains edits and reading position");
+
+                    await Invoke("OpenLibraryDocument", notebook);
+                    var paper = Field("_paper")!.GetType();
+                    foreach (string name in new[] { "SchoolGrid", "SchoolRuled", "HandwritingPractice", "GradingBook" })
+                    {
+                        type.GetMethod("SetPaper", fields)!.Invoke(workspace, [Enum.Parse(paper, name)]);
+                        await Invoke("Write", notebook);
+                        await Invoke("OpenLibraryDocument", notebook);
+                        Check(Field("_paper")!.ToString() == name
+                            && (await FinkFile.ReadAsync(notebook)).View.Paper == name,
+                            $"{name} paper renders in workspace and survives reopening");
+                    }
+
+                    var markdown = Path.Combine(files, "ghi-chu.md");
+                    const string transcription = "Ghi chú tiếng Việt\n\n- English notes";
+                    await (Task)type.GetMethod("SaveRecognizedMarkdown",
+                        BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, [markdown, transcription])!;
+                    Check(File.ReadAllText(markdown) == transcription,
+                        "Markdown preserves Vietnamese accents, English and formatting verbatim");
+
+                    void SetCamera(double zoom, double x, double y)
+                    {
+                        type.GetField("_zoom", fields)!.SetValue(workspace, zoom);
+                        type.GetField("_x", fields)!.SetValue(workspace, x);
+                        type.GetField("_y", fields)!.SetValue(workspace, y);
+                    }
+                }
                 if (mode == "png")
                 {
                     type.GetField("_a4", fields)!.SetValue(workspace, true);
@@ -280,14 +889,16 @@ internal static partial class Program
                             && Requested(true, false, false, true),
                         "Barrel, inversion and eraser flags invoke temporary erasing"
                     );
-                    Call("SetPenButtonsEnabled", false);
+                    Call("SavePenSettings", false, 0, InkStrokeProfile.NeutralPressure, false, false,
+                        new Dictionary<Guid, int>());
                     Call("LoadPenSettings");
                     Check(
                         !Requested(true, true, true, true)
-                            && File.Exists(Path.Combine(root, "pen-buttons.disabled")),
+                            && File.Exists(Path.Combine(root, "pen-settings.json")),
                         "Persisted opt-out ignores all special pen flags"
                     );
-                    Call("SetPenButtonsEnabled", true);
+                    Call("SavePenSettings", true, 0, InkStrokeProfile.NeutralPressure, false, false,
+                        new Dictionary<Guid, int>());
 
                     void Exercise(InkDocument document, string surface)
                     {
@@ -382,6 +993,19 @@ internal static partial class Program
         new W.Application().Run(window);
     }
 
+    private static Windows.UI.Xaml.Controls.Button? FindNoticeButton(Windows.UI.Xaml.DependencyObject root, string name)
+    {
+        if (root is Windows.UI.Xaml.Controls.Button button && button.Name == name)
+            return button;
+        for (int i = 0; i < Windows.UI.Xaml.Media.VisualTreeHelper.GetChildrenCount(root); i++)
+        {
+            var found = FindNoticeButton(Windows.UI.Xaml.Media.VisualTreeHelper.GetChild(root, i), name);
+            if (found != null)
+                return found;
+        }
+        return null;
+    }
+
     private static async Task<string> WaitForPrimary(string folder)
     {
         string? file = null;
@@ -464,20 +1088,4 @@ internal static partial class Program
         Console.WriteLine("PASS " + message);
     }
 
-    private delegate bool WindowCallback(nint window, nint state);
-
-    [DllImport("user32.dll")]
-    private static extern bool EnumWindows(WindowCallback callback, nint state);
-
-    [DllImport("user32.dll")]
-    private static extern uint GetWindowThreadProcessId(nint window, out uint process);
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetWindowText(nint window, StringBuilder text, int count);
-
-    [DllImport("user32.dll")]
-    private static extern nint GetDlgItem(nint window, int id);
-
-    [DllImport("user32.dll")]
-    private static extern bool PostMessage(nint window, uint message, nint wParam, nint lParam);
 }

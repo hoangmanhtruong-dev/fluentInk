@@ -1,7 +1,6 @@
 using System.Windows.Interop;
 using FluentInk.UI.Commerce;
 using Windows.UI.Xaml.Controls;
-using W = System.Windows;
 
 namespace FluentInk.UI;
 
@@ -44,51 +43,45 @@ internal sealed partial class Workspace
             var offer = premium.IsOwned ? null : await premium.FindOffer();
             string details = premium.IsOwned
                 ? "Premium đã được kích hoạt cho tài khoản Microsoft Store hiện tại."
-                : "Mua một lần để mở trình chiếu, PDF từ 15 trang, chèn trang PDF và giấy OLED.";
+                : "Mở khóa bằng một lần mua\n\n• Trình chiếu với laser và spotlight\n• Chú thích PDF từ 15 trang và chèn trang PDF\n• Nền giấy OLED";
             if (!premium.IsOwned && offer == null)
                 details += store.HasPackageIdentity
                     ? "\nGói mua hiện chưa có sẵn cho bản cài đặt hoặc tài khoản này."
                     : "\nMua và khôi phục qua bản cài từ Microsoft Store.";
             if (feature != null && !premium.IsOwned)
                 details = feature + " cần Premium.\n\n" + details;
-            var dialog = new ContentDialog
-            {
-                XamlRoot = View.XamlRoot,
-                Title = "FluentInk Premium",
-                Content = new TextBlock{Text=details,TextWrapping=Windows.UI.Xaml.TextWrapping.Wrap},
-                PrimaryButtonText = offer == null ? "" : $"Mua một lần · {offer.Price}",
-                SecondaryButtonText = "Khôi phục giao dịch",
-                CloseButtonText = "Đóng",
-                DefaultButton = ContentDialogButton.Close,
-            };
-            switch (await dialog.ShowAsync())
+            var tone = premium.IsOwned ? NoticeTone.Success : NoticeTone.Premium;
+            var dialog = Notice(premium.IsOwned ? "Premium đã kích hoạt" : "FluentInk Premium",
+                details, tone, primary: offer == null ? "" : $"Mua · {offer.Price}",
+                secondary: "Khôi phục giao dịch");
+            switch (await ShowNotice(dialog))
             {
                 case ContentDialogResult.Primary when offer != null:
-                    ShowPremiumStatus(await premium.Purchase(offer) switch
+                    var purchase = await premium.Purchase(offer);
+                    var purchaseMessage = purchase switch
                     {
                         PremiumPurchase.Activated => "Premium đã được kích hoạt.",
                         PremiumPurchase.PendingLicense => "Store đã nhận giao dịch. Hãy chọn Khôi phục giao dịch để kiểm tra quyền Premium.",
                         PremiumPurchase.Canceled => null,
                         _ => "Microsoft Store chưa hoàn tất giao dịch. Hãy thử lại."
-                    });
+                    };
+                    if (purchaseMessage != null)
+                        await ShowNotice(Notice(purchase == PremiumPurchase.Activated ? "Premium đã kích hoạt" : "Mua Premium",
+                            purchaseMessage, purchase == PremiumPurchase.Activated ? NoticeTone.Success : NoticeTone.Warning));
                     break;
                 case ContentDialogResult.Secondary:
                     var status = await premium.Restore();
-                    ShowPremiumStatus(status switch
+                    var restoreMessage = status switch
                     {
                         PremiumLicense.Owned => "Đã khôi phục Premium.",
                         PremiumLicense.NotOwned => "Store chưa tìm thấy quyền Premium cho bản cài đặt và tài khoản hiện tại.",
                         _ => "Chưa đọc được quyền từ Microsoft Store. Hãy kiểm tra bản cài đặt và tài khoản Store."
-                    });
+                    };
+                    await ShowNotice(Notice("Khôi phục Premium", restoreMessage,
+                        status == PremiumLicense.Owned ? NoticeTone.Success : NoticeTone.Warning));
                     break;
             }
         });
-    }
-
-    private void ShowPremiumStatus(string? message)
-    {
-        if (message != null)
-            W.MessageBox.Show(_window, message, "FluentInk Premium", W.MessageBoxButton.OK);
     }
 
     private void DisposePremium()

@@ -169,10 +169,12 @@ internal sealed partial class Workspace
     {
         var ink = _notebook?.Ink ?? _document;
         var view = _notebook?.View ?? State();
+        var layers = ink.Layers.Capture();
         return _notebookDraft.Write(
             _folder,
             (path, previous) =>
-                FinkFile.SaveSnapshotAsync(path, view, ink.CaptureStrokes(), previous),
+                FinkFile.SaveSnapshotAsync(path, view, ink.CaptureStrokes(), previous, layers,
+                    protection: _notebookProtection),
             force
         );
     }
@@ -181,17 +183,17 @@ internal sealed partial class Workspace
     {
         if (!InPdf || !_pdfDirty)
             return Task.CompletedTask;
-        var source = _pdf!.Path;
         return _pdfDraft.Write(
             PdfDraftFolder,
-            (path, previous) => PdfProjectFile.SaveAsync(path, source, SnapshotPdf(), previous),
+            (path, previous) => PdfProjectFile.SaveAsync(path, OpenCurrentPdfSource, SnapshotPdf(),
+                previous, _pdfProtection),
             force
         );
     }
 
     private async void DraftTick(object? sender, object e)
     {
-        if (!CanEdit)
+        if (!CanEdit && _layerDialog == null)
             return;
         try
         {
@@ -243,17 +245,12 @@ internal sealed partial class Workspace
             {
                 if (!File.Exists(path + ".clean"))
                 {
-                    var answer = W.MessageBox.Show(
-                        _window,
-                        $"Có bản nháp {label} từ phiên chưa đóng bình thường.\n\nCó: Khôi phục bản checkpoint gần nhất.\nKhông: Xóa bản nháp.\nHủy: Giữ lại để lần sau.",
-                        "Khôi phục FluentInk",
-                        W.MessageBoxButton.YesNoCancel,
-                        W.MessageBoxImage.Question,
-                        W.MessageBoxResult.Yes
-                    );
-                    if (answer == W.MessageBoxResult.Cancel)
+                    var answer = await ShowNotice(Notice("Khôi phục bản nháp",
+                        $"FluentInk tìm thấy bản nháp {label} từ phiên trước. Bạn có thể mở lại lần tự lưu gần nhất hoặc giữ bản nháp để xử lý sau.",
+                        NoticeTone.Warning, "Để sau", "Khôi phục", "Xóa bản nháp"));
+                    if (answer == Windows.UI.Xaml.Controls.ContentDialogResult.None)
                         return;
-                    if (answer == W.MessageBoxResult.No)
+                    if (answer == Windows.UI.Xaml.Controls.ContentDialogResult.Secondary)
                     {
                         DraftCheckpoint.DeleteFiles(path);
                         continue;
@@ -270,12 +267,17 @@ internal sealed partial class Workspace
                     {
                         await apply(candidate);
                     }
+                    catch (OperationCanceledException)
+                    {
+                        return;
+                    }
                     catch (Exception ex)
                         when (ex
                                 is IOException
                                     or InvalidDataException
                                     or UnauthorizedAccessException
                                     or System.Text.Json.JsonException
+                                    or System.Security.Cryptography.CryptographicException
                                     or System.Runtime.InteropServices.COMException
                         )
                     {
@@ -285,17 +287,13 @@ internal sealed partial class Workspace
                     draft.Adopt(path, lease, previous);
                     lease = null;
                     if (previous)
-                        W.MessageBox.Show(
-                            _window,
-                            $"Đã mở checkpoint trước của {label} vì bản mới nhất không đọc được.",
-                            "Khôi phục FluentInk",
-                            W.MessageBoxButton.OK,
-                            W.MessageBoxImage.Warning
-                        );
+                        await ShowNotice(Notice("Đã khôi phục bản tự lưu trước",
+                            $"FluentInk đã mở bản tự lưu trước của {label} vì bản gần nhất không đọc được.",
+                            NoticeTone.Warning));
                     return;
                 }
                 if (failure != null)
-                    Error(
+                    await ShowError(
                         new IOException(
                             $"Không đọc được checkpoint của {label}. Các tệp nháp vẫn được giữ. {failure.Message}",
                             failure

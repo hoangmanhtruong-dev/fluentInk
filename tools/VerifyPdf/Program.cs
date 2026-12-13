@@ -111,6 +111,20 @@ if (exported.PageCount != 102)
     throw new InvalidDataException("Expected 102 exported pages.");
 Console.WriteLine($"Windows.Data.Pdf reopened {exported.PageCount} pages.");
 
+var summaryPath = Path.ChangeExtension(args[1], ".summary.pdf");
+await PdfExport.SaveSummaryAsync(document, summaryPath, savedProject.Pages
+    .Select(p => new PdfExport.AnnotationPage(p.SourceIndex, new Size(p.Width, p.Height), p.Bookmark, p.Strokes))
+    .ToArray());
+using var summary = await PdfSource.OpenAsync(summaryPath);
+Console.WriteLine($"Windows.Data.Pdf reopened the {summary.PageCount}-page annotation summary.");
+var longSummaryPath = Path.ChangeExtension(args[1], ".summary-long.pdf");
+await PdfExport.SaveSummaryAsync(document, longSummaryPath, Enumerable.Range(0, 30)
+    .Select(_ => new PdfExport.AnnotationPage(null, PdfExportPage.A4, null, [sheets[0].Strokes[0]]))
+    .ToArray());
+using var longSummary = await PdfSource.OpenAsync(longSummaryPath);
+if (longSummary.PageCount < 2)
+    throw new InvalidDataException("Expected a second sheet for 30 annotation blocks.");
+
 static InkStroke[] Ink(Size size)
 {
     var builder = new InkStrokeBuilder();

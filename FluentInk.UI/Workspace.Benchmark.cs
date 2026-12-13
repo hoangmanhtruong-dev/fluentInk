@@ -81,7 +81,7 @@ internal sealed partial class Workspace
         var ram = ResidentMemory.PrivateMiB();
         long submissions = _tiles.StrokeSubmissions;
         _metrics!.Text =
-            $"{_frameCount / seconds:F1} FPS   {ram:F1} MiB private\nHiện {visible:N0}   Cull {_document.Count - visible:N0}\nRender {(submissions - _lastStrokeSubmissions) / seconds:N0} lượt nét/s\nTile {_tiles.Cached} / {TileLayer.Capacity}";
+            $"{_frameCount / seconds:F1} FPS   {ram:F1} MiB private\nHiện {visible:N0}   Cull {_document.VisibleCount - visible:N0}\nRender {(submissions - _lastStrokeSubmissions) / seconds:N0} lượt nét/s\nTile {_tiles.Cached} / {TileLayer.Capacity}";
         _lastStrokeSubmissions = submissions;
         _sampleStart = Stopwatch.GetTimestamp();
         _frameCount = 0;

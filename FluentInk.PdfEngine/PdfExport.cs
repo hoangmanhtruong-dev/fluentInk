@@ -18,7 +18,7 @@ public sealed record PdfExportPage(
     public static Size A4 => new(210 * 96 / 25.4, 297 * 96 / 25.4);
 }
 
-public static class PdfExport
+public static partial class PdfExport
 {
     public sealed record CanvasPage(string Title, Rect Region, IReadOnlyList<InkStroke> Strokes);
 
@@ -63,6 +63,12 @@ public static class PdfExport
             )
         )
             throw new IOException("Hãy chọn tên khác để giữ nguyên tệp PDF gốc.");
+        using var input = File.OpenRead(source);
+        Save(input, target, pages);
+    }
+
+    public static void Save(Stream source, string target, IReadOnlyList<PdfExportPage> pages)
+    {
         using var document = PdfReader.Open(source, PdfDocumentOpenMode.Modify);
         document.Options.ColorMode = PdfColorMode.Undefined;
         if (
@@ -149,6 +155,16 @@ public static class PdfExport
             return new((float)(left + x * width), (float)(bottom + y * height));
         }
 
+        AppendMapped(document, page, [new(new Rect(left, bottom, width, height),
+            Transform, edit.Strokes, canvasDark)]);
+    }
+
+    private sealed record InkPlacement(Rect Clip, Func<Vector2, Vector2> Transform,
+        IReadOnlyList<InkStroke> Strokes, bool? DarkPaper = null);
+
+    private static void AppendMapped(PdfDocument document, PdfPage page,
+        IReadOnlyList<InkPlacement> placements, string labels = "")
+    {
         var resources = page.Elements.GetDictionary("/Resources");
         if (resources == null)
         {
@@ -199,40 +215,43 @@ public static class PdfExport
                 streams.Elements.Add(item);
             content.AppendLine("Q");
         }
-        content.AppendLine("q");
-        content.Append(
-            FormattableString.Invariant(
-                $"{left:0.###} {bottom:0.###} {width:0.###} {height:0.###} re W n\n"
-            )
-        );
-        if (canvasDark == true)
-            content.Append(
-                FormattableString.Invariant(
-                    $"0 0 0 rg\n{left:0.###} {bottom:0.###} {width:0.###} {height:0.###} re f\n"
-                )
-            );
-        foreach (
-            var stroke in edit.Strokes.OrderByDescending(s => s.DrawingAttributes.DrawAsHighlighter)
-        )
+        foreach (var (clip, transform, strokes, canvasDark) in placements)
         {
-            var attr = stroke.DrawingAttributes;
-            var color = attr.Color;
-            if (!attr.DrawAsHighlighter)
-            {
-                if (canvasDark == true && color.R < 65 && color.G < 65 && color.B < 65)
-                    color = Colors.White;
-                if (canvasDark == false && color.R == 255 && color.G == 255 && color.B == 255)
-                    color = Color.FromArgb(255, 30, 43, 48);
-            }
-            content.Append(Alpha(attr.DrawAsHighlighter ? .6 : color.A / 255.0)).AppendLine(" gs");
+            var (left, bottom, width, height) = (clip.X, clip.Y, clip.Width, clip.Height);
+            content.AppendLine("q");
             content.Append(
                 FormattableString.Invariant(
-                    $"{color.R / 255.0:0.####} {color.G / 255.0:0.####} {color.B / 255.0:0.####} rg\n"
+                    $"{left:0.###} {bottom:0.###} {width:0.###} {height:0.###} re W n\n"
                 )
             );
-            VectorInk.Append(content, stroke, Transform);
+            if (canvasDark == true)
+                content.Append(
+                    FormattableString.Invariant(
+                        $"0 0 0 rg\n{left:0.###} {bottom:0.###} {width:0.###} {height:0.###} re f\n"
+                    )
+                );
+            foreach (var stroke in strokes.OrderByDescending(s => s.DrawingAttributes.DrawAsHighlighter))
+            {
+                var attr = stroke.DrawingAttributes;
+                var color = attr.Color;
+                if (!attr.DrawAsHighlighter)
+                {
+                    if (canvasDark == true && color.R < 65 && color.G < 65 && color.B < 65)
+                        color = Colors.White;
+                    if (canvasDark == false && color.R == 255 && color.G == 255 && color.B == 255)
+                        color = Color.FromArgb(255, 30, 43, 48);
+                }
+                content.Append(Alpha(attr.DrawAsHighlighter ? .6 : color.A / 255.0)).AppendLine(" gs");
+                content.Append(
+                    FormattableString.Invariant(
+                        $"{color.R / 255.0:0.####} {color.G / 255.0:0.####} {color.B / 255.0:0.####} rg\n"
+                    )
+                );
+                VectorInk.Append(content, stroke, transform);
+            }
+            content.AppendLine("Q");
         }
-        content.AppendLine("Q");
+        content.Append(labels);
         AddStream(content.ToString());
         page.Elements["/Contents"] = streams;
     }

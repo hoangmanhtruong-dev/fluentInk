@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Windows.UI.Input.Inking;
 
 namespace FluentInk.InkEngine;
@@ -9,22 +10,32 @@ public sealed record PdfProjectPage(
     double Width,
     double Height,
     string? Bookmark,
-    IReadOnlyList<InkStroke> Strokes
+    IReadOnlyList<InkStroke> Strokes,
+    IReadOnlyList<byte>? LayerIndices = null
 );
 
 public sealed record PdfProjectContent(
     string SourceName,
     int CurrentPage,
-    IReadOnlyList<PdfProjectPage> Pages
+    IReadOnlyList<PdfProjectPage> Pages,
+    InkLayerState? Layers = null
 );
 
 public sealed class PdfProjectAsset : IDisposable
 {
     public string SourcePath { get; }
+    private readonly FinkProtection? _protection;
 
-    internal PdfProjectAsset(string sourcePath) => SourcePath = sourcePath;
+    internal PdfProjectAsset(string sourcePath, FinkProtection? protection = null) =>
+        (SourcePath, _protection) = (sourcePath, protection);
 
-    public void Dispose() => File.Delete(SourcePath);
+    public Stream OpenRead() => FinkProtection.OpenRead(SourcePath, _protection);
+
+    public void Dispose()
+    {
+        _protection?.Dispose();
+        File.Delete(SourcePath);
+    }
 }
 
 public static class PdfProjectFile
@@ -49,23 +60,30 @@ public static class PdfProjectFile
         int Version,
         string SourceName,
         int CurrentPage,
-        PageInfo[] Pages
+        PageInfo[] Pages,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InkLayerState? Layers = null
     );
 
-    public static bool IsProject(string path)
+    public static bool IsProject(string path, FinkProtection? protection = null)
     {
-        using var zip = ZipFile.OpenRead(path);
+        using var input = FinkProtection.OpenRead(path, protection);
+        using var zip = new ZipArchive(input, ZipArchiveMode.Read);
         return zip.GetEntry(ManifestEntry) != null;
     }
 
     private static string InkEntry(int index) => $"pages/{index:D5}.ink";
 
+    public static Task SaveAsync(string target, string source, PdfProjectContent content,
+        string? previous = null, FinkProtection? protection = null) =>
+        SaveAsync(target, () => FinkProtection.OpenFile(source), content, previous, protection);
+
     public static Task SaveAsync(
-        string target, string source, PdfProjectContent content, string? previous = null) =>
+        string target, Func<Stream> openSource, PdfProjectContent content,
+        string? previous = null, FinkProtection? protection = null) =>
         Task.Run(() =>
         {
             var manifest = new Manifest(
-                1,
+                content.Layers == null ? 1 : 2,
                 content.SourceName,
                 content.CurrentPage,
                 content
@@ -76,7 +94,8 @@ public static class PdfProjectFile
                         p.Bookmark,
                         p.Strokes.Count
                     ))
-                    .ToArray()
+                    .ToArray(),
+                content.Layers
             );
             Validate(manifest);
             string temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -91,20 +110,12 @@ public static class PdfProjectFile
                     )
                 )
                 {
-                    using (
-                        var archive = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true)
-                    )
+                    void WriteArchive(Stream stream)
                     {
+                        using var archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: true);
                         using (var metadata = archive.CreateEntry(ManifestEntry).Open())
                             JsonSerializer.Serialize(metadata, manifest);
-                        using (
-                            var input = new FileStream(
-                                source,
-                                FileMode.Open,
-                                FileAccess.Read,
-                                FileShare.Read | FileShare.Delete
-                            )
-                        )
+                        using (var input = openSource())
                         using (
                             var output = archive
                                 .CreateEntry(SourceEntry, CompressionLevel.NoCompression)
@@ -119,18 +130,24 @@ public static class PdfProjectFile
                         }
                         for (int i = 0; i < content.Pages.Count; i++)
                         {
-                            var strokes = content.Pages[i].Strokes;
+                            var page = content.Pages[i];
+                            var strokes = page.Strokes;
                             if (strokes.Count == 0)
                                 continue;
                             using var ink = archive
                                 .CreateEntry(InkEntry(i), CompressionLevel.Fastest)
                                 .Open();
-                            VectorCodec.Write(ink, strokes);
+                            VectorCodec.Write(ink, strokes, manifest.Layers?.Layers.Count ?? 0, page.LayerIndices);
                         }
                     }
+                    if (protection == null)
+                        WriteArchive(file);
+                    else
+                        protection.Write(file, WriteArchive);
                     file.Flush(true);
                 }
-                using (var verification = ZipFile.OpenRead(temporary))
+                using (var verificationFile = FinkProtection.OpenRead(temporary, protection))
+                using (var verification = new ZipArchive(verificationFile, ZipArchiveMode.Read))
                 {
                     Entry(verification, ManifestEntry, 8 * 1024 * 1024);
                     if (
@@ -150,10 +167,12 @@ public static class PdfProjectFile
             }
         });
 
-    public static Task<(PdfProjectAsset Asset, PdfProjectContent Content)> OpenAsync(string path) =>
+    public static Task<(PdfProjectAsset Asset, PdfProjectContent Content)> OpenAsync(
+        string path, FinkProtection? protection = null) =>
         Task.Run(() =>
         {
-            using var archive = ZipFile.OpenRead(path);
+            using var archiveFile = FinkProtection.OpenRead(path, protection);
+            using var archive = new ZipArchive(archiveFile, ZipArchiveMode.Read);
             var metadata = Entry(archive, ManifestEntry, 8 * 1024 * 1024);
             Manifest manifest;
             using (var stream = metadata.Open())
@@ -167,14 +186,15 @@ public static class PdfProjectFile
             {
                 var info = manifest.Pages[i];
                 InkStroke[] strokes = [];
+                byte[]? indices = null;
                 if (info.StrokeCount > 0)
                 {
                     var entry = Entry(archive, InkEntry(i), MaxInkBytes - inkBytes);
                     inkBytes += entry.Length;
                     using var ink = entry.Open();
-                    strokes = VectorCodec.Read(ink, info.StrokeCount);
+                    strokes = VectorCodec.Read(ink, info.StrokeCount, manifest.Layers?.Layers.Count ?? 0, out indices);
                 }
-                pages[i] = new(info.SourceIndex, info.Width, info.Height, info.Bookmark, strokes);
+                pages[i] = new(info.SourceIndex, info.Width, info.Height, info.Bookmark, strokes, indices);
             }
 
             var source = Entry(archive, SourceEntry, MaxSourceBytes);
@@ -182,8 +202,9 @@ public static class PdfProjectFile
                 throw new InvalidDataException("PDF nguồn bị rỗng.");
             var extracted = Path.Combine(
                 Path.GetTempPath(),
-                "FluentInk-source-" + Guid.NewGuid().ToString("N") + ".pdf"
+                "FluentInk-source-" + Guid.NewGuid().ToString("N") + (protection == null ? ".pdf" : ".cache")
             );
+            var assetProtection = protection == null ? null : FinkProtection.Ephemeral();
             try
             {
                 using var input = source.Open();
@@ -193,25 +214,41 @@ public static class PdfProjectFile
                     FileAccess.Write,
                     FileShare.None
                 );
-                var buffer = new byte[128 * 1024];
-                long copied = 0;
-                int read;
-                while ((read = input.Read(buffer)) != 0)
+                void CopySource(Stream target)
                 {
-                    copied += read;
-                    if (copied > source.Length)
-                        throw new InvalidDataException("Sai dung lượng PDF nguồn.");
-                    output.Write(buffer, 0, read);
+                    var buffer = new byte[128 * 1024];
+                    try
+                    {
+                        long copied = 0;
+                        int read;
+                        while ((read = input.Read(buffer)) != 0)
+                        {
+                            copied += read;
+                            if (copied > source.Length)
+                                throw new InvalidDataException("Sai dung lượng PDF nguồn.");
+                            target.Write(buffer, 0, read);
+                        }
+                        if (copied != source.Length)
+                            throw new InvalidDataException("PDF nguồn bị thiếu dữ liệu.");
+                    }
+                    finally
+                    {
+                        if (assetProtection != null)
+                            System.Security.Cryptography.CryptographicOperations.ZeroMemory(buffer);
+                    }
                 }
-                if (copied != source.Length)
-                    throw new InvalidDataException("PDF nguồn bị thiếu dữ liệu.");
+                if (assetProtection == null)
+                    CopySource(output);
+                else
+                    assetProtection.Write(output, CopySource);
                 return (
-                    new PdfProjectAsset(extracted),
-                    new PdfProjectContent(manifest.SourceName, manifest.CurrentPage, pages)
+                    new PdfProjectAsset(extracted, assetProtection),
+                    new PdfProjectContent(manifest.SourceName, manifest.CurrentPage, pages, manifest.Layers)
                 );
             }
             catch
             {
+                assetProtection?.Dispose();
                 File.Delete(extracted);
                 throw;
             }
@@ -229,7 +266,8 @@ public static class PdfProjectFile
     private static void Validate(Manifest manifest)
     {
         if (
-            manifest.Version != 1
+            (manifest.Version != 1 && manifest.Version != 2)
+            || (manifest.Version == 2) != (manifest.Layers != null)
             || string.IsNullOrWhiteSpace(manifest.SourceName)
             || manifest.SourceName.Length > 255
             || Path.GetFileName(manifest.SourceName) != manifest.SourceName
@@ -239,6 +277,8 @@ public static class PdfProjectFile
             || manifest.CurrentPage >= manifest.Pages.Length
         )
             throw new InvalidDataException("Định dạng dự án PDF không hợp lệ.");
+        if (manifest.Layers != null)
+            InkLayers.Validate(manifest.Layers);
 
         int sourceIndex = 0;
         long strokes = 0;

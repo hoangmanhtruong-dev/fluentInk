@@ -21,6 +21,26 @@ Bật **Thước ảo** trên thanh công cụ. Kéo thân thước để dời 
 
 Kiểm thử cửa sổ chạy cùng các ca trên canvas và PDF nguồn 100 trang. Mô phỏng kéo đầu thước, xoay hai điểm chạm, viết bám mép và hai chế độ tẩy. Một lượt tẩy đoạn cắt hai nét tại bốn chỗ, tạo sáu mảnh. Một lần Undo khôi phục hai nét gốc và một lần Redo áp lại cả bốn vết cắt.
 
+### Làm mượt nét và lực nhấn
+
+**Tệp → Cài đặt bút** lưu mức làm mượt 0–100 và độ nhạy lực nhấn 0–100 trên máy. Mặc định mức làm mượt là 0,
+độ nhạy là 50. Nét xem trước vẫn do Windows Ink vẽ trong lúc kéo. Khi nhấc bút, app làm mượt nét đã hoàn tất
+trên canvas, PDF và khung viết phóng to. Đầu nét, cuối nét và góc gấp được giữ. Nét theo thước hoặc nắn hình
+giữ hình học của công cụ. Độ nhạy thay đổi đường cong áp lực của bút vật lý, còn chuột và ngòi cố định giữ lực
+nhấn ban đầu. Viết bằng bút một lần rồi mở **Tệp → Cài đặt bút** để chọn bút vừa dùng. Chỉnh mức lực nhấn và
+bấm **Lưu** để lưu cấu hình theo ID Windows cung cấp. Bút không cấp ID dùng cấu hình mặc định. Làm mượt và
+các công tắc dùng chung trên máy. [Microsoft · PenDevice](https://learn.microsoft.com/en-us/uwp/api/windows.devices.input.pendevice)
+
+Hai công tắc cử chỉ tắt sẵn và có thể bật độc lập. **Gạch qua lại để xóa** cần ít nhất bốn lượt đủ dài và
+chỉ xóa nét đang hiện bị gạch trúng, với một lần Undo. **Khoanh kín để chọn** cần vòng đủ lớn bao quanh nét
+đang hiện, sau đó chuyển sang Lasso để dùng các thao tác trên vùng chọn. Nét không khớp điều kiện vẫn là mực.
+Hai cử chỉ dùng bút vật lý trên canvas, PDF và khung viết phóng to. Nhấn giữ để nắn hình trong vùng viết
+chính được ưu tiên hơn cử chỉ.
+
+Chạy `dotnet run --project tools/VerifyRecovery -c Release -- --profile` để kiểm tra với mẫu áp lực, góc nghiêng
+và thời gian mô phỏng, bao gồm mở lại sổ và dự án PDF.
+Chạy với `--gestures` để kiểm tra hai ID bút, hai công tắc, Undo/Redo và lớp ẩn trên canvas lẫn PDF.
+
 ## Nhận dạng chữ viết tay
 
 Dùng **Lasso** khoanh nét trên canvas hoặc trên trang PDF, chọn **Nhận dạng chữ viết tay** rồi chọn ngôn ngữ. Có thể sửa văn bản trong hộp thoại trước khi bấm **Sao chép**. Nét gốc được giữ nguyên.
@@ -67,6 +87,37 @@ File ZIP chứa một không gian mực với tọa độ có dấu theo DIP (1/
 
 Khi mở, codec kiểm tra định dạng, số mẫu và tràn số trước khi thay nội dung đang mở. R-tree dựng lại từ nét. Khi lưu, app ghi file tạm cùng thư mục, flush rồi thay file đích. Có thể dùng Ctrl+S để ghi file chính và Ctrl+O để mở. Kết quả đo RAM và dung lượng có trong [báo cáo hiệu năng](PERFORMANCE.md).
 
+### Lớp mực
+
+**Tệp → Lớp mực** hoặc **Ctrl+Shift+L** mở danh sách lớp. Có thể tạo, đổi tên, ẩn, hiện và chọn lớp để viết. Mỗi
+sổ có tối đa 32 lớp. Trong dự án PDF, danh sách và trạng thái lớp dùng chung giữa các trang. Nếu tắt lớp đang
+viết, FluentInk chuyển sang lớp đang hiện tiếp theo. Khi tất cả lớp đều ẩn, bút chờ đến lúc bật lại một lớp.
+
+Lớp ẩn được giữ trong tài liệu và checkpoint. Nét ở lớp ẩn được loại khỏi render, lasso, tẩy, tìm chữ viết tay,
+xuất PNG, xuất PDF và tóm tắt chú thích. Thao tác cắt một phần nét giữ lớp của nét gốc. Lịch sử Undo/Redo tiếp
+tục theo trình tự chỉnh sửa nét.
+
+Sổ có lớp tùy chỉnh dùng manifest **1.3**, dự án PDF có lớp dùng manifest **2**. Codec vector **2** ghi thêm một
+byte chỉ số lớp cho mỗi nét. File cũ mở với lớp **Mực** duy nhất. File chỉ dùng lớp mặc định tiếp tục được ghi
+bằng định dạng cũ.
+
+### Bảo vệ bằng PIN
+
+**Tệp → Bảo vệ bằng PIN** tạo một bản sao `.fink` mới cho sổ hoặc dự án PDF và chuyển phiên chỉnh sửa sang
+bản đó. PIN của FluentInk có 8–32 chữ số, được hỏi lại mỗi lần mở. App không lưu PIN hay khóa dẫn xuất trên
+ổ đĩa. Dùng PIN dài và khó đoán. Nếu quên PIN, FluentInk không thể khôi phục nội dung.
+
+Bản đã khóa ghi ZIP hiện có qua lớp mã hóa có xác thực AES-GCM. Khóa gốc dẫn xuất bằng PBKDF2-SHA256 với salt
+riêng, mỗi lần ghi dùng khóa tệp mới và nonce theo số thứ tự khối. Trình đọc xác thực chiều dài và từng khối
+khi đọc. Bản nháp và phiên bản mới của bản đã khóa cũng được mã hóa. PDF nhúng trong dự án đã khóa khi mở lại
+dùng bộ đệm đĩa mã hóa với khóa phiên, và các tệp `.fink` cũ vẫn mở theo luồng cũ.
+
+Bản gốc, lịch sử cũ và bản sao đã tạo trước khi bật PIN giữ nguyên trạng thái ban đầu. Tên và vị trí tệp vẫn
+hiển thị trong thư viện. Bản xuất PDF, PNG và các định dạng chia sẻ thông thường dùng định dạng riêng của chúng.
+
+Chạy `dotnet run --project tools/VerifyRecovery -c Release -- --lock "$fixture/source.pdf"` để kiểm tra lưu và mở
+lại trong hai tiến trình riêng, từ chối PIN sai, từ chối dữ liệu mã hóa bị sửa và mở lại PDF 100 trang.
+
 ### Checkpoint cục bộ
 
 Sổ và dự án PDF cùng ghi checkpoint khi nghỉ khoảng một giây, đạt 32 thay đổi nét hoặc đã qua khoảng năm giây kể từ lần sửa đầu tiên chưa lưu. Việc chụp trạng thái đợi lượt bút hoặc tẩy kết thúc. UI chụp tham chiếu nét. Sắp thứ tự, nén, flush và thay file chạy ở luồng nền. Mỗi lần thay giữ một thế hệ trước ở tệp `.previous`. Các tệp checkpoint tiếp tục dùng định dạng `.fink` đang có.
@@ -77,11 +128,46 @@ Sau một lần đóng bất thường, FluentInk hỏi có khôi phục checkpo
 
 Giai đoạn 2 đã có A4, lasso, hold-to-snap, auto-scroll và lưu file. Letter và slide cần thêm chế độ trang.
 
+### Thư viện và lịch sử phiên bản
+
+**Tệp → Thư viện** hoặc **Ctrl+L** liệt kê sổ, PDF gốc và dự án PDF đã mở hoặc lưu trên máy. Có thể tìm theo tên,
+ghim tài liệu, duyệt đến tệp khác và mở trình khôi phục bản nháp. Thư viện lưu đường dẫn, trang PDF, zoom và vị trí
+trong thư mục dữ liệu cục bộ. Vị trí cập nhật khi mở, lưu, chuyển tài liệu hoặc đóng cửa sổ bình thường. Nếu chuyển
+sang cửa sổ kích thước khác, giới hạn pan được tính lại để trang vẫn nằm trong vùng nhìn hợp lệ.
+
+Mỗi lần ghi đè sổ hoặc dự án PDF, thao tác thay tệp nguyên tử đồng thời giữ bản cũ trong thư mục
+`.fluentink-history` cạnh tài liệu. FluentInk giữ tối đa năm phiên bản trước mỗi tệp, gồm cả PDF nhúng trong từng
+phiên bản dự án. Khôi phục tạo một bản sao tại đường dẫn mới. Sổ và dự án dùng lại codec hiện có.
+
+Menu **Mẫu giấy** có thêm vở ô li, kẻ ngang 4 ô li, giấy tập viết và sổ chấm bài. Sau khi nhận dạng chữ từ vùng
+lasso, chọn **Xuất Markdown** để lưu văn bản đang hiển thị dưới dạng UTF-8, kể cả các chỉnh sửa trước khi xuất.
+
+### Thư viện hình mẫu
+
+**Tệp → Thư viện hình mẫu** hoặc **Ctrl+Shift+G** có mũi tên, khung, dấu kiểm, ngôi sao và lưới điểm. Chọn
+**Đặt hình**, rồi chạm để chèn cỡ mặc định hoặc kéo để định kích thước và hướng của mũi tên. Hình vào lớp
+mực đang chọn dưới dạng vector, lưu trong `.fink` và xuất cùng PDF. Mỗi lần đặt hình là một bước Undo.
+
+**Bắt dính vào lưới** lưu trên máy, hiện lưới hướng dẫn trong khi đặt hình, căn các điểm đặt và biên vùng
+chọn khi kéo bằng Lasso. Lưới gốc có bước 16 DIP. Ở mức zoom thấp, app dùng bội số của bước này để lưới
+vẫn dễ nhìn. Nét viết tay giữ vị trí con trỏ. Lưới hướng dẫn chỉ xuất hiện trong chế độ đặt hình.
+
+### Làm việc với PDF
+
+**Khung viết phóng to.** Chọn **Tệp → Khung viết phóng to** hoặc nhấn **Ctrl+Shift+W** trên canvas hay PDF. Dùng nút
+chọn vùng hoặc bốn mũi tên để đặt khung, rồi chọn mức 2×, 3× hoặc 4× so với góc nhìn chính. Nét chuột và bút đi vào
+tài liệu hiện tại, giữ lực nhấn và thuộc tính nét. Undo/Redo dùng chung với trang chính. Khung tái sử dụng ảnh PDF
+đang xem và có cache tối đa 16 tile mực, được giải phóng khi đóng khung.
+
 - **Mở và điều hướng PDF.** Ctrl+O mở PDF từ FileStream chỉ đọc. Windows.Data.Pdf render trang đang xem vào một ảnh với trần 2,4 triệu pixel và cạnh tối đa 2.048 pixel. Trang native và stream ảnh được giải phóng ngay sau khi nhận kết quả. Khi chuyển trang, ảnh mới thay ảnh cũ. Có thể nhập số trang hoặc dùng Page Up / Page Down.
 - **Viết và chèn trang.** Mỗi trang có InkDocument và lịch sử hoàn tác riêng. Nút cộng ở thanh điều hướng chèn một trang A4 ngay sau trang hiện tại. Đóng PDF trong menu Tệp trở lại sổ đang mở. Khi có thay đổi PDF chưa xuất, app hỏi trước khi đóng.
 - **Dự án PDF.** Ctrl+S lưu dự án `.fink` chỉnh sửa được. Container ZIP dùng `pdf-project.json` phiên bản 1 để lưu PDF gốc tại `assets/source.pdf`, trang hiện tại, thứ tự trang, kích thước DIP và bookmark. Trang có mực dùng cùng codec vector với sổ. PDF gốc được stream khi lưu và giải nén ra file tạm khi mở. Phần xem PDF vẫn chỉ render từng trang cần dùng. File sổ `.fink` cũ giữ định dạng riêng.
 - **Nháp và điều hướng.** PDF dùng cơ chế checkpoint và phục hồi chung với sổ. Thanh trang dùng danh sách ảo hóa. Thumbnail cạnh dài tối đa 144 px tải khi ô hiện ra và được bỏ khi ô tái sử dụng. Bookmark và bộ lọc trang đã ghi chú hoạt động với cả trang PDF và A4 chèn.
 - **Xuất PDF.** Tệp → Xuất PDF ghi một bản sao bằng PDFsharp. Các stream nội dung gốc được giữ lại và bọc bằng cặp lưu/khôi phục trạng thái đồ họa trên trang có mực. Các đường viền nét bút dựng từ đoạn Bézier và lực nhấn được ghi thành path PDF. Bảng màu và alpha của dạ quang nằm trong ExtGState. Phép đổi DIP sang tọa độ PDF dùng CropBox hiệu dụng và góc xoay trang. Nét xuất trở thành nội dung vector của trang. Dùng dự án `.fink` để sửa lại nét.
+- **Tóm tắt chú thích.** Tệp → Xuất tóm tắt chú thích gom các vùng mực theo thứ tự trang của dự án, từ trên xuống
+  trong từng trang. Trang trống được bỏ qua. Mỗi vùng có nhãn số trang, mục lục có tên bookmark khi có. Mực và dạ
+  quang giữ dạng vector, phần PDF bên dưới dùng ảnh cắt theo góc nhìn đã xoay. Các vùng tự nối sang trang A4 tiếp
+  theo khi hết chỗ.
 
 PDF đã chỉnh sửa được ghi ra bản sao riêng. Bản xuất là tài liệu được ghi lại nên chữ ký số của nguồn không được bảo toàn trên bản sao. [Báo cáo kiểm thử PDF](PDF_TESTING.md)
 

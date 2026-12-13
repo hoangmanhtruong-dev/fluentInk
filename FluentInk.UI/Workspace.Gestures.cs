@@ -2,7 +2,7 @@ using System.Diagnostics;
 using System.Numerics;
 using FluentInk.Core;
 using FluentInk.InkEngine;
-using RBush;
+using Windows.Devices.Input;
 using Windows.Foundation;
 using Windows.UI;
 using Windows.UI.Input.Inking;
@@ -30,7 +30,9 @@ internal sealed partial class Workspace
     private long _motionTime,
         _tickTime;
     private bool _dragSelection,
-        _snapChecked;
+        _snapChecked,
+        _strokeUsesPressure;
+    private Guid? _strokePenId;
     private Point[]? _snap;
     private uint? _selectionPointer;
     private Border? _actions;
@@ -50,6 +52,9 @@ internal sealed partial class Workspace
             if (_discardNativePenStroke)
                 return;
             _wet = true;
+            _strokeUsesPressure = point.PointerDevice.PointerDeviceType == PointerDeviceType.Pen;
+            _strokePenId = _strokeUsesPressure ? ObservePen(point) : null;
+            UpdateWritingInput();
             _origin = World(new Point(0, 0));
             _snap = null;
             _snapChecked = false;
@@ -84,6 +89,7 @@ internal sealed partial class Workspace
             EndPenErase(e.CurrentPoint.PointerId);
             _discardNativePenStroke = false;
             _wet = false;
+            UpdateWritingInput();
             _inkTimer.Stop();
             _snap = null;
             Refresh();
@@ -141,17 +147,19 @@ internal sealed partial class Workspace
 
     private InkStroke ToWorld(InkStroke source)
     {
+        int sensitivity = _strokeUsesPressure && !source.DrawingAttributes.IgnorePressure
+            ? PressureForPen(_strokePenId) : InkStrokeProfile.NeutralPressure;
         if (_snap is { Length: > 1 } shape)
         {
             var builder = new InkStrokeBuilder();
             builder.SetDefaultDrawingAttributes(source.DrawingAttributes);
-            float pressure = source.GetInkPoints().Average(p => p.Pressure);
+            float pressure = source.GetInkPoints().Average(p => InkStrokeProfile.AdjustPressure(p.Pressure, sensitivity));
             return builder.CreateStrokeFromInkPoints(
                 shape.Select(p => new InkPoint(p, pressure)).ToArray(),
                 Matrix3x2.Identity
             );
         }
-        var stroke = source.Clone();
+        var stroke = InkStrokeProfile.Apply(source, _penSettings.Smoothing, sensitivity);
         stroke.PointTransform *= Matrix3x2.CreateTranslation((float)_origin.X, (float)_origin.Y);
         return stroke;
     }
@@ -187,7 +195,21 @@ internal sealed partial class Workspace
     {
         var p = World(screen);
         if (_dragSelection)
+        {
             _delta = new(p.X - _gestureStart.X, p.Y - _gestureStart.Y);
+            if (_snapTemplates)
+            {
+                if (Distance(p, _gestureStart) * _zoom < 3)
+                    _delta = default;
+                else
+                {
+                    var bounds = Bounds();
+                    var snapped = InkTemplate.Snap(new Point(bounds.X + _delta.X, bounds.Y + _delta.Y),
+                        InkTemplate.GridStep(_zoom));
+                    _delta = new Point(snapped.X - bounds.X, snapped.Y - bounds.Y);
+                }
+            }
+        }
         else if (_lasso.Count == 0 || Distance(p, _lasso[^1]) * _zoom > 2)
             _lasso.Add(p);
         DrawOverlay();
@@ -208,21 +230,7 @@ internal sealed partial class Workspace
         }
         else if (!_dragSelection && _lasso.Count >= 3)
         {
-            var area = new Envelope(
-                _lasso.Min(p => p.X),
-                _lasso.Min(p => p.Y),
-                _lasso.Max(p => p.X),
-                _lasso.Max(p => p.Y)
-            );
-            var container = new InkStrokeContainer();
-            var probes = _document
-                .Query(area)
-                .Select(i => (Item: i, Stroke: i.Value.Clone()))
-                .ToArray();
-            foreach (var probe in probes)
-                container.AddStroke(probe.Stroke);
-            container.SelectWithPolyLine(_lasso);
-            _selected.AddRange(probes.Where(p => p.Stroke.Selected).Select(p => p.Item));
+            _selected.AddRange(SelectWithLoop(_lasso));
         }
         _selectionPointer = null;
         _delta = default;
@@ -230,6 +238,16 @@ internal sealed partial class Workspace
         _lasso.Clear();
         ShowActions();
         Refresh();
+    }
+
+    private Item[] SelectWithLoop(IReadOnlyList<Point> path)
+    {
+        var container = new InkStrokeContainer();
+        var probes = _document.Query(GestureBounds(path))
+            .Select(item => (Item: item, Stroke: item.Value.Clone())).ToArray();
+        container.AddStrokes(probes.Select(probe => probe.Stroke));
+        container.SelectWithPolyLine(path);
+        return probes.Where(probe => probe.Stroke.Selected).Select(probe => probe.Item).ToArray();
     }
 
     private void EditSelection(Color? color)

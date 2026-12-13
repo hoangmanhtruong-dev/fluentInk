@@ -7,21 +7,36 @@ namespace FluentInk.InkEngine;
 
 using Item = SpatialItem<InkStroke>;
 
-public sealed class InkDocument
+public sealed class InkDocument(InkLayers? layers = null)
 {
     private readonly RBush<Item> _tree = new();
+    private readonly int[] _layerCounts = new int[InkLayers.Limit];
+    public InkLayers Layers { get; } = layers ?? new();
 
     private sealed record Edit(Item[] Removed, Item[] Added);
 
     private readonly Stack<Edit> _undo = new(),
         _redo = new();
     public int Count { get; private set; }
+    public int VisibleCount
+    {
+        get
+        {
+            if (Layers.AllVisible)
+                return Count;
+            int count = 0;
+            for (byte i = 0; i < Layers.Items.Count; i++)
+                if (Layers.IsVisible(i))
+                    count += _layerCounts[i];
+            return count;
+        }
+    }
     public long Revision { get; private set; }
     public bool CanRedo => _redo.Count > 0;
-    public IEnumerable<Item> All => InPaintOrder(_tree.Search());
+    public IEnumerable<Item> All => InPaintOrder(Visible(_tree.Search()));
 
     public static IOrderedEnumerable<Item> InPaintOrder(IEnumerable<Item> items) =>
-        items.OrderBy(i => i.PaintOrder).ThenBy(i => i.Order);
+        items.OrderBy(i => i.Layer).ThenBy(i => i.PaintOrder).ThenBy(i => i.Order);
 
     private readonly HashSet<Item> _eraseRemoved = new(),
         _eraseAdded = new();
@@ -29,33 +44,46 @@ public sealed class InkDocument
     public bool CanUndo => _undo.Count > 0;
     public event Action<Envelope>? Changed;
 
-    public IReadOnlyList<Item> Query(Envelope bounds) => _tree.Search(bounds).ToArray();
+    private IEnumerable<Item> Visible(IEnumerable<Item> items) =>
+        Layers.AllVisible ? items : items.Where(item => Layers.IsVisible(item.Layer));
+
+    public IReadOnlyList<Item> Query(Envelope bounds) => Visible(_tree.Search(bounds)).ToArray();
 
     public IReadOnlyList<InkStroke> CaptureStrokes() => new StrokeSnapshot(_tree.Search().ToArray());
 
-    private sealed class StrokeSnapshot(Item[] items) : IReadOnlyList<InkStroke>
-    {
-        private readonly Lazy<InkStroke[]> _ordered = new(() =>
-            InPaintOrder(items).Select(item => item.Value).ToArray());
+    public IReadOnlyList<InkStroke> CaptureVisibleStrokes() => new StrokeSnapshot(Visible(_tree.Search()).ToArray());
 
-        public int Count => items.Length;
-        public InkStroke this[int index] => _ordered.Value[index];
-        public IEnumerator<InkStroke> GetEnumerator() =>
-            ((IEnumerable<InkStroke>)_ordered.Value).GetEnumerator();
+    internal sealed class StrokeSnapshot : IReadOnlyList<InkStroke>
+    {
+        private readonly Lazy<Item[]> _ordered;
+
+        internal StrokeSnapshot(Item[] items)
+        {
+            Count = items.Length;
+            _ordered = new(() => InPaintOrder(items).ToArray());
+        }
+
+        public int Count { get; }
+        public InkStroke this[int index] => _ordered.Value[index].Value;
+        internal byte[]? GetLayerIndices() => _ordered.Value.Any(item => item.Layer != 0)
+            ? _ordered.Value.Select(item => item.Layer).ToArray() : null;
+        public IEnumerator<InkStroke> GetEnumerator() => _ordered.Value.Select(item => item.Value).GetEnumerator();
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
     public void Add(IEnumerable<InkStroke> strokes)
     {
-        var items = strokes.Select(s => Create(++_sequence, s)).ToArray();
+        if (Layers.Active is not { } layer)
+            return;
+        var items = strokes.Select(s => Create(++_sequence, s, layer)).ToArray();
         if (items.Length > 0)
             Commit(new([], items));
     }
 
-    private static Item Create(long order, InkStroke stroke, long? paintOrder = null)
+    private static Item Create(long order, InkStroke stroke, byte layer, long? paintOrder = null)
     {
         var b = stroke.BoundingRect;
-        return new Item(order, stroke, new Envelope(b.Left, b.Top, b.Right, b.Bottom), paintOrder);
+        return new Item(order, stroke, new Envelope(b.Left, b.Top, b.Right, b.Bottom), paintOrder, layer);
     }
 
     public void Replace(IReadOnlyList<Item> items, Func<InkStroke, InkStroke>? change)
@@ -66,15 +94,17 @@ public sealed class InkDocument
             change == null
                 ? Array.Empty<Item>()
                 : items
-                    .Select(i => Create(i.Order, change(i.Value.Clone()), i.PaintOrder))
+                    .Select(i => Create(i.Order, change(i.Value.Clone()), i.Layer, i.PaintOrder))
                     .ToArray();
         Commit(new(items.ToArray(), added));
     }
 
-    public void Load(IEnumerable<InkStroke> strokes)
+    public void Load(IEnumerable<InkStroke> strokes, IReadOnlyList<byte>? indices = null)
     {
-        var added = strokes.Select(s => Create(++_sequence, s)).ToArray();
-        Apply(new(All.ToArray(), added));
+        var snapshot = strokes as IReadOnlyList<InkStroke> ?? strokes.ToArray();
+        InkLayers.ValidateIndices(indices, snapshot.Count, Layers.Items.Count);
+        var added = snapshot.Select((s, i) => Create(++_sequence, s, indices?[i] ?? 0)).ToArray();
+        Apply(new(_tree.Search().ToArray(), added));
         _undo.Clear();
         _redo.Clear();
         _eraseRemoved.Clear();
@@ -91,12 +121,17 @@ public sealed class InkDocument
     private void Apply(Edit edit)
     {
         foreach (var item in edit.Removed)
+        {
             _tree.Delete(item);
+            _layerCounts[item.Layer]--;
+        }
         if (edit.Added.Length > 64)
             _tree.BulkLoad(edit.Added);
         else
             foreach (var item in edit.Added)
                 _tree.Insert(item);
+        foreach (var item in edit.Added)
+            _layerCounts[item.Layer]++;
         Count += edit.Added.Length - edit.Removed.Length;
         if (edit.Added.Length + edit.Removed.Length == 0)
             return;
@@ -130,7 +165,7 @@ public sealed class InkDocument
                     continue;
                 removed.Add(item);
                 foreach (var fragment in fragments)
-                    added.Add(Create(++_sequence, fragment, item.PaintOrder));
+                    added.Add(Create(++_sequence, fragment, item.Layer, item.PaintOrder));
                 continue;
             }
             // Windows Ink performs the narrow-phase lasso hit test on the actual stroke.

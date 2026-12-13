@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Windows.UI.Input.Inking;
 
 namespace FluentInk.InkEngine;
@@ -16,7 +17,8 @@ public sealed record NotebookView(
         IReadOnlyList<CanvasFrame>? Frames = null
 );
 
-public sealed record Notebook(NotebookView View, IReadOnlyList<InkStroke> Strokes);
+public sealed record Notebook(NotebookView View, IReadOnlyList<InkStroke> Strokes,
+    InkLayerState? Layers = null, IReadOnlyList<byte>? LayerIndices = null);
 
 public static class FinkFile
 {
@@ -26,7 +28,8 @@ public static class FinkFile
         string Unit,
         string Ink,
         NotebookView View,
-        int StrokeCount
+        int StrokeCount,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InkLayerState? Layers = null
     );
 
     private const string EntryName = "pages/0001.ink";
@@ -36,28 +39,38 @@ public static class FinkFile
         string path,
         NotebookView view,
         IEnumerable<InkStroke> strokes,
-        string? previous = null
-    ) => SaveSnapshotAsync(path, view, strokes.ToArray(), previous);
+        string? previous = null,
+        InkLayerState? layers = null,
+        IReadOnlyList<byte>? layerIndices = null,
+        FinkProtection? protection = null
+    ) => SaveSnapshotAsync(path, view, strokes is InkDocument.StrokeSnapshot snapshot ? snapshot : strokes.ToArray(),
+        previous, layers, layerIndices, protection);
 
     public static async Task SaveSnapshotAsync(
         string path,
         NotebookView view,
         IReadOnlyList<InkStroke> snapshot,
-        string? previous = null
+        string? previous = null,
+        InkLayerState? layers = null,
+        IReadOnlyList<byte>? layerIndices = null,
+        FinkProtection? protection = null
     )
     {
         var frames = view.Frames?.ToArray();
         ValidateFrames(frames);
+        if (layers != null)
+            InkLayers.Validate(layers);
         var metadata = new Manifest(
             1,
-            frames == null ? 1 : 2,
+            layers != null ? 3 : frames == null ? 1 : 2,
             "DIP",
             EntryName,
             view with
             {
                 Frames = frames,
             },
-            snapshot.Count
+            snapshot.Count,
+            layers
         );
         await Task.Run(() =>
         {
@@ -73,15 +86,20 @@ public static class FinkFile
                     )
                 )
                 {
-                    using (var archive = new ZipArchive(file, ZipArchiveMode.Create, true))
+                    void WriteArchive(Stream stream)
                     {
+                        using var archive = new ZipArchive(stream, ZipArchiveMode.Create, true);
                         using (var meta = archive.CreateEntry("manifest.json").Open())
                             JsonSerializer.Serialize(meta, metadata);
                         using var dest = archive
                             .CreateEntry(EntryName, CompressionLevel.SmallestSize)
                             .Open();
-                        VectorCodec.Write(dest, snapshot);
+                        VectorCodec.Write(dest, snapshot, layers?.Layers.Count ?? 0, layerIndices);
                     }
+                    if (protection == null)
+                        WriteArchive(file);
+                    else
+                        protection.Write(file, WriteArchive);
                     file.Flush(true);
                 }
                 Commit(temp, path, previous);
@@ -102,9 +120,10 @@ public static class FinkFile
             File.Move(temporary, target, overwrite: true);
     }
 
-    public static async Task<Notebook> ReadAsync(string path)
+    public static async Task<Notebook> ReadAsync(string path, FinkProtection? protection = null)
     {
-        using var archive = ZipFile.OpenRead(path);
+        using var inputFile = FinkProtection.OpenRead(path, protection);
+        using var archive = new ZipArchive(inputFile, ZipArchiveMode.Read);
         var meta = archive.GetEntry("manifest.json")
             ?? throw new InvalidDataException("Thiếu manifest.");
         if (meta.Length > ManifestLimit)
@@ -114,6 +133,8 @@ public static class FinkFile
         if (
             m is not { FormatMajor: 1, Unit: "DIP", View: { } v }
             || (m.Ink != EntryName && m.Ink != "pages/0001.isf")
+            || (m.Layers != null && (m.FormatMinor < 3 || m.Ink != EntryName))
+            || (m.FormatMinor == 3 && m.Layers == null)
             || m.StrokeCount is < 0 or > 1_000_000
             || !double.IsFinite(v.Zoom)
             || v.Zoom is < 0.125 or > 8
@@ -124,14 +145,19 @@ public static class FinkFile
         )
             throw new InvalidDataException("Định dạng sổ không hợp lệ.");
         ValidateFrames(v.Frames);
+        if (m.Layers != null)
+            InkLayers.Validate(m.Layers);
         var entry = archive.GetEntry(m.Ink) ?? throw new InvalidDataException("Thiếu dữ liệu nét.");
         if (entry.Length > 256L * 1024 * 1024)
             throw new InvalidDataException("Trang mực quá lớn.");
         if (m.Ink == EntryName)
         {
             using var packed = entry.Open();
-            var decoded = await Task.Run(() => VectorCodec.Read(packed, m.StrokeCount));
-            return new Notebook(v, decoded);
+            return await Task.Run(() =>
+            {
+                var decoded = VectorCodec.Read(packed, m.StrokeCount, m.Layers?.Layers.Count ?? 0, out var indices);
+                return new Notebook(v, decoded, m.Layers, indices);
+            });
         }
         var container = new InkStrokeContainer();
         if (entry.Length > 0)

@@ -22,11 +22,16 @@ public sealed class PdfSource : IDisposable
         _document = document;
     }
 
-    public static async Task<PdfSource> OpenAsync(string path, bool allowDelete = false)
+    public static Task<PdfSource> OpenAsync(string path, bool allowDelete = false)
     {
         path = System.IO.Path.GetFullPath(path);
         var sharing = allowDelete ? FileShare.Read | FileShare.Delete : FileShare.Read;
         var file = new FileStream(path, FileMode.Open, FileAccess.Read, sharing);
+        return OpenAsync(file, path);
+    }
+
+    public static async Task<PdfSource> OpenAsync(Stream file, string path)
+    {
         IRandomAccessStream? stream = null;
         try
         {

@@ -79,7 +79,7 @@ internal sealed partial class Workspace
         return true;
     }
 
-    private void TogglePresentation()
+    private async void TogglePresentation()
     {
         if (Presenting)
         {
@@ -98,11 +98,13 @@ internal sealed partial class Workspace
         }
         catch (Exception ex)
         {
-            Error(ex);
+            await ShowError(ex);
             return;
         }
 
         ClearSelection();
+        CancelTemplate();
+        CloseWritingZoom();
         _restoreHudAfterPresentation = _hud != null;
         StopHud();
         _navigation.Clear();
@@ -155,7 +157,7 @@ internal sealed partial class Workspace
         _fitPresentationOnResize = InPdf && _editorCamera.PdfIndex != _pdfIndex;
         if (_fitPresentationOnResize)
             FitPdf();
-        _ink.InkPresenter.IsInputEnabled = !_busy && _pens.ContainsKey(_tool);
+        UpdateWritingInput();
         if (_restoreHudAfterPresentation)
         {
             _restoreHudAfterPresentation = false;

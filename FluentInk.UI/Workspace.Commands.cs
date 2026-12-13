@@ -68,19 +68,35 @@ internal sealed partial class Workspace
         View.Loaded -= Loaded;
         InitializePremium();
         LoadPenSettings();
-        await Run(async () =>
+        _snapTemplates = File.Exists(TemplateSettingsPath);
+        await Run(RecoverWorkspaceDrafts);
+    }
+
+    private async Task RecoverWorkspaceDrafts()
+    {
+        await RecoverDraft(_folder, "sổ", _notebookDraft, async path =>
         {
-            await RecoverDraft(_folder, "sổ", _notebookDraft, async path =>
+            var key = await ReadProtection(path, recovering: true);
+            try
             {
-                Apply(await FinkFile.ReadAsync(path));
-                _dirty = true;
-            });
-            await RecoverDraft(PdfDraftFolder, "dự án PDF", _pdfDraft, async path =>
+                Apply(await FinkFile.ReadAsync(path, key));
+                _notebookProtection?.Dispose();
+                _notebookProtection = key;
+            }
+            finally
             {
-                await OpenPdfProject(path, recovered: true);
-                _pdfDirty = true;
-                SetPdfTitle(recovered: true);
-            });
+                if (_notebookProtection != key)
+                    key?.Dispose();
+            }
+            _path = null;
+            _dirty = true;
+            _window.Title = "Sổ khôi phục · FluentInk";
+        });
+        await RecoverDraft(PdfDraftFolder, "dự án PDF", _pdfDraft, async path =>
+        {
+            await OpenPdfProject(path, recovered: true);
+            _pdfDirty = true;
+            SetPdfTitle(recovered: true);
         });
     }
 
@@ -100,6 +116,14 @@ internal sealed partial class Workspace
             return;
         if (ctrl && shift && key == 'D')
             ToggleHud();
+        else if (ctrl && shift && key == 'L')
+            ShowInkLayers();
+        else if (ctrl && key == 'L')
+            ShowLibrary();
+        else if (ctrl && shift && key == 'W')
+            ToggleWritingZoom();
+        else if (ctrl && shift && key == 'G')
+            ShowTemplates();
         else if (ctrl && key == 'S')
             SaveFile();
         else if (ctrl && key == 'O')
@@ -114,6 +138,10 @@ internal sealed partial class Workspace
             History(true);
         else if (key == 0x2E && CanEdit && _selected.Count > 0)
             EditSelection(null);
+        else if (key == 0x1B && _templateKind != null)
+            CancelTemplate();
+        else if (key == 0x1B && _zoomPicker?.Visibility == Windows.UI.Xaml.Visibility.Visible)
+            PickWritingRegion(false);
         else if (key == 0x1B && (_selected.Count > 0 || _searchInkBounds != null))
             ClearSelection();
         else
@@ -126,9 +154,11 @@ internal sealed partial class Workspace
 
     private void Apply(Notebook notebook)
     {
+        var ink = new InkDocument(new InkLayers(notebook.Layers));
+        ink.Load(notebook.Strokes, notebook.LayerIndices);
         ClearSelection();
         RestoreView(notebook.View);
-        _document.Load(notebook.Strokes);
+        BindInk(ink);
         Refresh();
     }
 
@@ -146,35 +176,27 @@ internal sealed partial class Workspace
         Refresh();
     }
 
-    private void Error(Exception ex) =>
-        W.MessageBox.Show(
-            _window,
-            ex.Message,
-            "FluentInk",
-            W.MessageBoxButton.OK,
-            W.MessageBoxImage.Error
-        );
-
     private async Task Run(Func<Task> operation)
     {
         if (_busy)
             return;
         _busy = true;
         _field.IsHitTestVisible = false;
-        _ink.InkPresenter.IsInputEnabled = false;
+        UpdateWritingInput();
         try
         {
             await operation();
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            Error(ex);
+            await ShowError(ex);
         }
         finally
         {
             _busy = false;
             _field.IsHitTestVisible = true;
-            _ink.InkPresenter.IsInputEnabled = !Presenting && _pens.ContainsKey(_tool);
+            UpdateWritingInput();
             if (_closeAfterOperation)
             {
                 _closeAfterOperation = false;
@@ -201,11 +223,15 @@ internal sealed partial class Workspace
     {
         if (_notebookDraft.OwnsTarget(path) || _pdfDraft.OwnsTarget(path))
             throw new IOException("Hãy lưu sổ bên ngoài tệp nháp đang mở.");
+        CheckSaveProtection(path, _notebookProtection);
         await _notebookDraft.WaitForWrite();
-        await FinkFile.SaveAsync(path, State(), _document.All.Select(s => s.Value));
+        await LibraryStore.SaveVersioned(path, previous =>
+            FinkFile.SaveSnapshotAsync(path, State(), _document.CaptureStrokes(),
+                previous, _document.Layers.Capture(), protection: _notebookProtection));
         _path = path;
         _dirty = false;
-        _window.Title = Path.GetFileName(path) + " · FluentInk";
+        RememberCurrentLocation();
+        SetNotebookTitle();
         _notebookDraft.Delete();
     }
 
@@ -245,49 +271,69 @@ internal sealed partial class Workspace
         var picker = new OpenFileDialog { Filter = Filter + "|" + PdfFilter };
         if (picker.ShowDialog(_window) != true)
             return;
-        await Run(async () =>
+        await OpenLibraryDocument(picker.FileName);
+    }
+
+    private Task OpenLibraryDocument(string file) =>
+        Run(async () =>
         {
+            RememberCurrentLocation();
             if (
-                Path.GetExtension(picker.FileName)
+                Path.GetExtension(file)
                     .Equals(".pdf", StringComparison.OrdinalIgnoreCase)
             )
             {
-                await OpenPdf(picker.FileName);
+                await OpenPdf(file);
                 return;
             }
-            if (PdfProjectFile.IsProject(picker.FileName))
+            var key = await ReadProtection(file);
+            try
             {
-                await OpenPdfProject(picker.FileName);
-                return;
+                if (PdfProjectFile.IsProject(file, key))
+                    await OpenPdfProjectWithProtection(file, false, key);
+                else
+                    await OpenNotebookFile(file, key);
             }
-            var notebook = await FinkFile.ReadAsync(picker.FileName);
-            if (!await LeavePdf())
-                return;
-            if (_dirty)
+            finally
             {
-                var answer = W.MessageBox.Show(
-                    _window,
-                    "Lưu thay đổi trong sổ hiện tại trước khi mở?",
-                    "FluentInk",
-                    W.MessageBoxButton.YesNoCancel,
-                    W.MessageBoxImage.Question
-                );
-                if (answer == W.MessageBoxResult.Cancel)
-                    return;
-                if (answer == W.MessageBoxResult.Yes)
-                {
-                    if ((_path ?? PickSave()) is not { } path)
-                        return;
-                    await Write(path);
-                }
+                if (_pdfProtection != key && _notebookProtection != key)
+                    key?.Dispose();
             }
-            await _notebookDraft.WaitForWrite();
-            Apply(notebook);
-            _notebookDraft.Delete();
-            _path = picker.FileName;
-            _dirty = false;
-            _window.Title = Path.GetFileName(_path) + " · FluentInk";
         });
+
+    private async Task OpenNotebookFile(string file, FinkProtection? key)
+    {
+        var notebook = await FinkFile.ReadAsync(file, key);
+        if (!await LeavePdf())
+            return;
+        if (_dirty)
+        {
+            var answer = await ShowNotice(Notice("Lưu sổ trước khi mở?",
+                "Sổ hiện tại có thay đổi chưa lưu.", NoticeTone.Warning,
+                "Quay lại", "Lưu sổ", "Bỏ thay đổi"));
+            if (answer == Windows.UI.Xaml.Controls.ContentDialogResult.None)
+                return;
+            if (answer == Windows.UI.Xaml.Controls.ContentDialogResult.Primary)
+            {
+                if ((_path ?? PickSave()) is not { } path)
+                    return;
+                await Write(path);
+            }
+        }
+        await _notebookDraft.WaitForWrite();
+        RememberCurrentLocation();
+        var position = Library.Find(file);
+        Apply(position == null ? notebook : notebook with
+        {
+            View = notebook.View with { Zoom = position.Zoom, X = position.X, Y = position.Y },
+        });
+        _notebookProtection?.Dispose();
+        _notebookProtection = key;
+        _notebookDraft.Delete();
+        _path = file;
+        _dirty = false;
+        SetNotebookTitle();
+        RememberCurrentLocation();
     }
 
     private async void Closing(object? sender, CancelEventArgs e)
@@ -299,15 +345,19 @@ internal sealed partial class Workspace
             e.Cancel = true;
             _closeAfterOperation = true;
             _searchDialog?.Hide();
+            _layerDialog?.Hide();
+            _pinDialog?.Hide();
+            _activeNotice?.Hide();
             return;
         }
-        if (_wet || _rulerInkPointer != null)
+        if (_wet || _zoomWriting || _rulerInkPointer != null)
         {
             e.Cancel = true;
             return;
         }
         if (Presenting)
             ExitPresentation();
+        CancelTemplate();
         if (_penErasePointer is { } penPointer)
             EndPenErase(penPointer);
         if (_eraser != null)
@@ -321,6 +371,7 @@ internal sealed partial class Workspace
         _ink.InkPresenter.IsInputEnabled = false;
         try
         {
+            RememberCurrentLocation();
             if (InPdf)
             {
                 await _pdfDraft.WaitForWrite();
@@ -328,7 +379,7 @@ internal sealed partial class Workspace
             }
             await _notebookDraft.WaitForWrite();
             var notebookInk = _notebook?.Ink ?? _document;
-            if (notebookInk.Count > 0 || (_notebook?.Dirty ?? _dirty) || _path != null)
+            if ((_notebook?.Dirty ?? _dirty) || (_path == null && notebookInk.Count > 0))
                 await WriteNotebookDraft(force: true);
             _notebookDraft.MarkClean();
             _pdfDraft.MarkClean();
@@ -337,7 +388,7 @@ internal sealed partial class Workspace
         }
         catch (Exception ex)
         {
-            Error(ex);
+            await ShowError(ex);
             View.IsHitTestVisible = true;
             Select(_tool);
         }
@@ -365,6 +416,8 @@ internal sealed partial class Workspace
         StopPdfThumbnails();
         _pdf?.Dispose();
         _pdfProjectAsset?.Dispose();
+        _pdfProtection?.Dispose();
+        _notebookProtection?.Dispose();
         StopSmartInput();
         StopHud();
         ClearPresentationEffects();

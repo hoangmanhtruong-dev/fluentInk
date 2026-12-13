@@ -40,17 +40,23 @@ internal static class VectorCodec
         return new(Finite(), Finite(), Finite(), Finite(), Finite(), Finite());
     }
 
-    internal static void Write(Stream stream, IReadOnlyList<InkStroke> strokes)
+    internal static void Write(Stream stream, IReadOnlyList<InkStroke> strokes,
+        int layerCount = 0, IReadOnlyList<byte>? indices = null)
     {
         if (strokes.Count > 1_000_000)
             throw new InvalidDataException("Quá nhiều nét trong một sổ.");
+        indices ??= (strokes as InkDocument.StrokeSnapshot)?.GetLayerIndices();
+        InkLayers.ValidateIndices(indices, strokes.Count, layerCount);
         long total = 0;
         using var w = new BinaryWriter(stream, System.Text.Encoding.UTF8, true);
         w.Write(Magic);
-        w.Write((ushort)1);
+        w.Write((ushort)(layerCount == 0 ? 1 : 2));
         w.Write7BitEncodedInt(strokes.Count);
-        foreach (var s in strokes)
+        for (int i = 0; i < strokes.Count; i++)
         {
+            if (layerCount != 0)
+                w.Write(indices?[i] ?? (byte)0);
+            var s = strokes[i];
             var a = s.DrawingAttributes;
             var c = a.Color;
             w.Write(c.A);
@@ -94,16 +100,24 @@ internal static class VectorCodec
         }
     }
 
-    internal static InkStroke[] Read(Stream stream, int expected)
+    internal static InkStroke[] Read(Stream stream, int expected, int layerCount,
+        out byte[]? indices)
     {
         using var r = new BinaryReader(stream, System.Text.Encoding.UTF8, true);
-        if (r.ReadInt32() != Magic || r.ReadUInt16() != 1 || r.Read7BitEncodedInt() != expected)
+        if (r.ReadInt32() != Magic)
             throw new InvalidDataException("Header mực không hợp lệ.");
+        int version = r.ReadUInt16();
+        if (version is not (1 or 2) || (version == 2 && layerCount == 0)
+            || r.Read7BitEncodedInt() != expected)
+            throw new InvalidDataException("Header mực không hợp lệ.");
+        indices = version == 2 ? new byte[expected] : null;
         var strokes = new InkStroke[expected];
         long total = 0;
         var builder = new InkStrokeBuilder();
         for (int i = 0; i < expected; i++)
         {
+            if (indices != null && (indices[i] = r.ReadByte()) >= layerCount)
+                throw new InvalidDataException("Chỉ số lớp mực không hợp lệ.");
             var color = Color.FromArgb(r.ReadByte(), r.ReadByte(), r.ReadByte(), r.ReadByte());
             float width = r.ReadSingle(),
                 height = r.ReadSingle();

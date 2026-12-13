@@ -1,5 +1,7 @@
+using System.IO;
 using System.Runtime.InteropServices;
 using FluentInk.InkEngine;
+using Microsoft.Win32;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using W = System.Windows;
@@ -44,9 +46,14 @@ internal sealed partial class Workspace
                 Content = panel,
                 CloseButtonText = "Đóng",
                 PrimaryButtonText = "Sao chép",
+                SecondaryButtonText = "Xuất Markdown…",
                 DefaultButton = ContentDialogButton.Close,
                 IsPrimaryButtonEnabled = false,
+                IsSecondaryButtonEnabled = false,
             };
+            void UpdateActions() =>
+                dialog.IsSecondaryButtonEnabled = dialog.IsPrimaryButtonEnabled =
+                    preview.IsEnabled && !string.IsNullOrWhiteSpace(preview.Text);
             Task? recognition = null;
             async Task UpdatePreview()
             {
@@ -61,7 +68,7 @@ internal sealed partial class Workspace
                         return;
                     preview.Text = text;
                     preview.IsEnabled = text.Length > 0;
-                    dialog.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(text);
+                    UpdateActions();
                     status.Text =
                         text.Length == 0 ? "Không tìm thấy chữ trong vùng đã khoanh." : "";
                     status.Visibility =
@@ -76,9 +83,7 @@ internal sealed partial class Workspace
             }
 
             dialog.Opened += (_, _) => recognition = UpdatePreview();
-            preview.TextChanged += (_, _) =>
-                dialog.IsPrimaryButtonEnabled =
-                    preview.IsEnabled && !string.IsNullOrWhiteSpace(preview.Text);
+            preview.TextChanged += (_, _) => UpdateActions();
             dialog.PrimaryButtonClick += (_, e) =>
             {
                 try
@@ -95,7 +100,18 @@ internal sealed partial class Workspace
             };
             try
             {
-                await dialog.ShowAsync();
+                if (await dialog.ShowAsync() == ContentDialogResult.Secondary)
+                {
+                    var picker = new SaveFileDialog
+                    {
+                        Filter = "Markdown (*.md)|*.md",
+                        DefaultExt = ".md",
+                        AddExtension = true,
+                        FileName = "FluentInk-ghi-chu.md",
+                    };
+                    if (picker.ShowDialog(_window) == true)
+                        await SaveRecognizedMarkdown(picker.FileName, preview.Text);
+                }
             }
             finally
             {
@@ -104,5 +120,19 @@ internal sealed partial class Workspace
                     await recognition;
             }
         });
+    }
+
+    private static async Task SaveRecognizedMarkdown(string path, string text)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temporary, text);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            File.Delete(temporary);
+        }
     }
 }

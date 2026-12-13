@@ -51,6 +51,7 @@ internal sealed partial class Workspace
             var picker = new SaveFileDialog
             {
                 Filter = "Ảnh PNG (*.png)|*.png",
+                Title = CurrentProtection == null ? "Xuất ảnh PNG" : "Xuất PNG không khóa PIN",
                 DefaultExt = ".png",
                 AddExtension = true,
                 FileName = Path.GetFileNameWithoutExtension(

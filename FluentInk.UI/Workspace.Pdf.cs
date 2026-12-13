@@ -33,6 +33,7 @@ internal sealed partial class Workspace
     );
 
     private PdfSource? _pdf;
+    private InkLayers? _pdfLayers;
     private NotebookSession? _notebook;
     private readonly List<PdfSheet> _pdfPages = [];
     private int _pdfIndex;
@@ -109,12 +110,16 @@ internal sealed partial class Workspace
 
     private void BindInk(InkDocument ink)
     {
+        CancelTemplate();
         ClearSelection();
         _document.Changed -= DocumentChanged;
         _tiles.Bind(ink);
         _document = ink;
+        _zoomTiles?.Bind(ink);
+        _zoomFocus = null;
         _lastInkCount = ink.Count;
         _document.Changed += DocumentChanged;
+        UpdateWritingInput();
     }
 
     private static async Task<BitmapImage?> ReadPdfSheet(PdfSource pdf, PdfSheet page)
@@ -135,7 +140,7 @@ internal sealed partial class Workspace
         bool moved = _pdfIndex != index;
         _pdfIndex = index;
         var page = _pdfPages[index];
-        BindInk(page.Ink ??= new InkDocument());
+        BindInk(page.Ink ??= new InkDocument(_pdfLayers));
         _pdfImage.Source = image;
         FitPdf();
         UpdatePdfNavigation();
@@ -161,12 +166,14 @@ internal sealed partial class Workspace
     private async Task OpenPdf(string path)
     {
         var source = await PdfSource.OpenAsync(path);
-        var first = new PdfSheet(0);
+        var position = Library.Find(path);
+        int index = Math.Min(position?.Page ?? 0, source.PageCount - 1);
+        var pages = Enumerable.Range(0, source.PageCount).Select(i => new PdfSheet(i)).ToArray();
         BitmapImage? bitmap;
         try
         {
             await EnsurePdfEntitlement(source.PageCount);
-            bitmap = await ReadPdfSheet(source, first);
+            bitmap = await ReadPdfSheet(source, pages[index]);
             if (!await LeavePdf())
             {
                 source.Dispose();
@@ -179,10 +186,8 @@ internal sealed partial class Workspace
             throw;
         }
 
-        var pages = new List<PdfSheet> { first };
-        for (int i = 1; i < source.PageCount; i++)
-            pages.Add(new PdfSheet(i));
-        BeginPdf(source, pages, 0, bitmap, Path.GetFileName(path), null, null);
+        BeginPdf(source, pages, index, bitmap, Path.GetFileName(path), null, null);
+        RestorePdfLocation(path, position, index);
     }
 
     private async Task EnsurePdfEntitlement(int pages)
@@ -204,11 +209,13 @@ internal sealed partial class Workspace
         BitmapImage? bitmap,
         string name,
         string? projectPath,
-        PdfProjectAsset? asset
+        PdfProjectAsset? asset,
+        InkLayers? layers = null
     )
     {
         _notebook = new(_document, State(), _dirty, _window.Title);
         _pdf = source;
+        _pdfLayers = layers ?? new InkLayers();
         _pdfName = name;
         _pdfProjectAsset = asset;
         _pdfProjectPath = projectPath;
@@ -250,25 +257,38 @@ internal sealed partial class Workspace
 
     private async Task<bool> WritePdf()
     {
-        var source = _pdf!;
         var dialog = new SaveFileDialog
         {
             Filter = PdfFilter,
+            Title = CurrentProtection == null ? "Xuất PDF" : "Xuất PDF không khóa PIN",
             DefaultExt = ".pdf",
             FileName =
                 Path.GetFileNameWithoutExtension(_pdfProjectPath ?? _pdfName) + "-annotated.pdf",
         };
         if (dialog.ShowDialog(_window) != true)
             return false;
+        await WriteAnnotatedPdf(dialog.FileName);
+        return true;
+    }
+
+    private Task WriteAnnotatedPdf(string target)
+    {
+        var source = _pdf!;
         var pages = _pdfPages
             .Select(p => new PdfExportPage(
                 p.SourceIndex,
                 p.Size,
-                p.Ink?.All.Select(item => item.Value).ToArray() ?? []
+                p.Ink?.CaptureVisibleStrokes() ?? []
             ))
             .ToArray();
-        await Task.Run(() => PdfExport.Save(source.Path, dialog.FileName, pages));
-        return true;
+        if (!Path.GetExtension(target).Equals(".pdf", StringComparison.OrdinalIgnoreCase)
+            || Path.GetFullPath(source.Path).Equals(Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("Hãy chọn tệp PDF mới để giữ nguyên tài liệu nguồn.");
+        return Task.Run(() =>
+        {
+            using var input = OpenCurrentPdfSource();
+            PdfExport.Save(input, target, pages);
+        });
     }
 
     private async void ExportPdf()
@@ -284,15 +304,11 @@ internal sealed partial class Workspace
     {
         if (!_pdfDirty)
             return true;
-        var answer = W.MessageBox.Show(
-            _window,
-            "Lưu dự án .fink để tiếp tục chỉnh sửa chú thích và trang đã chèn?",
-            "FluentInk",
-            W.MessageBoxButton.YesNoCancel,
-            W.MessageBoxImage.Question
-        );
-        return answer == W.MessageBoxResult.No
-            || (answer == W.MessageBoxResult.Yes && await SavePdfProject());
+        var answer = await ShowNotice(Notice("Lưu thay đổi trong PDF?",
+            "Lưu dự án .fink để tiếp tục chỉnh sửa chú thích và trang đã chèn.",
+            NoticeTone.Warning, "Quay lại", "Lưu dự án", "Bỏ thay đổi"));
+        return answer == ContentDialogResult.Secondary
+            || (answer == ContentDialogResult.Primary && await SavePdfProject());
     }
 
     private async void ClosePdf()
@@ -313,8 +329,12 @@ internal sealed partial class Workspace
         _pdf!.Dispose();
         _pdfProjectAsset?.Dispose();
         _pdfProjectAsset = null;
+        _pdfProtection?.Dispose();
+        _pdfProtection = null;
         _pdfProjectPath = null;
+        _pdfLibraryPath = null;
         _pdf = null;
+        _pdfLayers = null;
         _pdfPages.Clear();
         _notebook = null;
         BindInk(saved.Ink);

@@ -47,6 +47,8 @@ internal sealed partial class Workspace
     private bool CanEdit => !Presenting && CanNavigate;
     private bool CanNavigate =>
         !_wet
+        && !_zoomWriting
+        && _templatePointer == null
         && _eraser == null
         && !RulerIsActive
         && !_busy
@@ -157,10 +159,17 @@ internal sealed partial class Workspace
                 InPdf
                     ?
                     [
+                        ("Thư viện    Ctrl+L", ShowLibrary),
+                        ("Khung viết phóng to", ToggleWritingZoom),
+                        ("Lớp mực…    Ctrl+Shift+L", ShowInkLayers),
+                        ("Thư viện hình mẫu…    Ctrl+Shift+G", ShowTemplates),
+                        ("Lịch sử phiên bản…", ShowCurrentHistory),
+                        ("Bảo vệ bằng PIN…", ProtectDocument),
                         ("Mở…    Ctrl+O", OpenFile),
                         ("Lưu dự án .fink    Ctrl+S", SaveFile),
                         ("Lưu dự án thành…", SaveFileAs),
                         ("Xuất PDF…", ExportPdf),
+                        ("Xuất tóm tắt chú thích…", ExportPdfSummary),
                         ("Xuất PNG…", ExportPng),
                         ("Chèn trang A4 sau trang này", InsertPdfPage),
                         ("Trình chiếu    F5", TogglePresentation),
@@ -170,6 +179,12 @@ internal sealed partial class Workspace
                     ]
                     :
                     [
+                        ("Thư viện    Ctrl+L", ShowLibrary),
+                        ("Khung viết phóng to", ToggleWritingZoom),
+                        ("Lớp mực…    Ctrl+Shift+L", ShowInkLayers),
+                        ("Thư viện hình mẫu…    Ctrl+Shift+G", ShowTemplates),
+                        ("Lịch sử phiên bản…", ShowCurrentHistory),
+                        ("Bảo vệ bằng PIN…", ProtectDocument),
                         ("Mở sổ hoặc PDF…    Ctrl+O", OpenFile),
                         ("Lưu    Ctrl+S", SaveFile),
                         ("Lưu thành…", () => SaveFileAs()),
@@ -219,15 +234,19 @@ internal sealed partial class Workspace
             ShowMenu(
                 paper,
                 Enum.GetValues<Paper>()
-                    .Select(
-                        (p, i) =>
-                            (
-                                new[] { "Trắng", "Chấm bi", "Kẻ ngang", "Caro", "Bảng đen OLED" }[
-                                    i
-                                ],
-                                (Action)(() => SetPaper(p))
-                            )
-                    )
+                    .Select(p => (p switch
+                    {
+                        Paper.White => "Trắng",
+                        Paper.Dots => "Chấm bi",
+                        Paper.Ruled => "Kẻ ngang",
+                        Paper.Grid => "Caro",
+                        Paper.Oled => "Bảng đen OLED",
+                        Paper.SchoolGrid => "Vở ô li",
+                        Paper.SchoolRuled => "Kẻ ngang 4 ô li",
+                        Paper.HandwritingPractice => "Tập viết",
+                        Paper.GradingBook => "Sổ chấm bài",
+                        _ => p.ToString(),
+                    }, (Action)(() => SetPaper(p))))
                     .ToArray()
             );
         row.Children.Add(paper);
@@ -335,6 +354,7 @@ internal sealed partial class Workspace
 
     private void Select(Tool tool)
     {
+        CancelTemplate();
         if (tool != Tool.Lasso)
             ClearSelection();
         _tool = tool;
@@ -344,7 +364,7 @@ internal sealed partial class Workspace
             );
         bool writes = _pens.TryGetValue(tool, out var preset);
         _ink.IsHitTestVisible = writes;
-        _ink.InkPresenter.IsInputEnabled = writes;
+        UpdateWritingInput();
         UpdateRuler();
         if (!writes)
             return;
@@ -354,8 +374,7 @@ internal sealed partial class Workspace
         var color = preset.Color;
         if (_paper == Paper.Oled && color == Palette[0])
             color = Colors.White;
-        _ink.InkPresenter.UpdateDefaultDrawingAttributes(
-            new InkDrawingAttributes
+        var attributes = new InkDrawingAttributes
             {
                 Color = color,
                 Size =
@@ -366,8 +385,9 @@ internal sealed partial class Workspace
                 IgnorePressure = marker,
                 PenTip = marker ? PenTipShape.Rectangle : PenTipShape.Circle,
                 PenTipTransform = fountain ? Matrix3x2.CreateRotation(-0.6f) : Matrix3x2.Identity,
-            }
-        );
+            };
+        _ink.InkPresenter.UpdateDefaultDrawingAttributes(attributes);
+        _zoomInk?.InkPresenter.UpdateDefaultDrawingAttributes(attributes);
     }
 
     private void History(bool redo)

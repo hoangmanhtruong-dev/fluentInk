@@ -1,5 +1,6 @@
 using System.Numerics;
 using FluentInk.Core;
+using FluentInk.InkEngine;
 using Windows.Devices.Input;
 using Windows.Foundation;
 using Windows.UI;
@@ -27,6 +28,7 @@ internal sealed partial class Workspace
     private Line? _rulerPreview;
     private InkDrawingAttributes? _rulerAttributes;
     private uint? _rulerInkPointer;
+    private Guid? _rulerPenId;
     private bool _rulerEnabled,
         _rulerPositioned,
         _rotateRuler;
@@ -208,6 +210,7 @@ internal sealed partial class Workspace
         )
         {
             _rulerInkPointer = e.Pointer.PointerId;
+            _rulerPenId = ObservePen(point);
             BeginRulerStroke(edge);
             AddRulerSample(point);
             return;
@@ -327,10 +330,10 @@ internal sealed partial class Workspace
 
     private void AddRulerSample(PointerPoint point)
     {
-        float pressure =
-            point.PointerDevice.PointerDeviceType == PointerDeviceType.Pen
-                ? point.Properties.Pressure
-                : .5f;
+        bool isPen = point.PointerDevice.PointerDeviceType == PointerDeviceType.Pen;
+        float pressure = isPen ? point.Properties.Pressure : .5f;
+        if (isPen && _rulerAttributes is { IgnorePressure: false })
+            pressure = InkStrokeProfile.AdjustPressure(pressure, PressureForPen(_rulerPenId));
         AddRulerInkPoint(
             point.Position,
             pressure,

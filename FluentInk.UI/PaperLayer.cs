@@ -13,6 +13,10 @@ internal enum Paper
     Ruled,
     Grid,
     Oled,
+    SchoolGrid,
+    SchoolRuled,
+    HandwritingPractice,
+    GradingBook,
 }
 
 internal sealed class PaperLayer : IDisposable
@@ -51,6 +55,12 @@ internal sealed class PaperLayer : IDisposable
         foreach (var item in _geometry)
             item.Dispose();
         _geometry.Clear();
+        if (IsSchoolPaper(paper))
+        {
+            SchoolPattern(paper);
+            _current = paper;
+            return;
+        }
         for (int i = 0; i < 8; i++)
         {
             if (paper == Paper.Dots)
@@ -67,6 +77,40 @@ internal sealed class PaperLayer : IDisposable
                 Line(new(16 * i, 0), new(1, Repeat), i);
         }
         _current = paper;
+    }
+
+    private static bool IsSchoolPaper(Paper paper) =>
+        paper is Paper.SchoolGrid or Paper.SchoolRuled or Paper.HandwritingPractice or Paper.GradingBook;
+
+    private void SchoolPattern(Paper paper)
+    {
+        switch (paper)
+        {
+            case Paper.SchoolGrid:
+            case Paper.SchoolRuled:
+                for (int i = 0; i < 16; i++)
+                {
+                    Line(new(0, 8 * i), new(Repeat, i % 4 == 0 ? 1 : .65f), i % 4 == 0 ? 0 : 1);
+                    if (paper == Paper.SchoolGrid)
+                        Line(new(8 * i, 0), new(i % 4 == 0 ? 1 : .65f, Repeat), i % 4 == 0 ? 0 : 1);
+                }
+                break;
+            case Paper.HandwritingPractice:
+                for (int y = 0; y < Repeat; y += 32)
+                {
+                    Line(new(0, y + 5), new(Repeat, .75f), 1);
+                    Line(new(0, y + 21), new(Repeat, 1), 0);
+                    for (int x = 0; x < Repeat; x += 8)
+                        Line(new(x, y + 13), new(4, .75f), 1);
+                }
+                break;
+            case Paper.GradingBook:
+                for (int y = 0; y < Repeat; y += 16)
+                    Line(new(0, y), new(Repeat, 1), 1);
+                foreach (int x in new[] { 0, 16, 80, 104 })
+                    Line(new(x, 0), new(1, Repeat), 0);
+                break;
+        }
     }
 
     private void Line(Vector2 offset, Vector2 size, int index)
@@ -90,18 +134,21 @@ internal sealed class PaperLayer : IDisposable
     {
         if (_current != paper)
             Pattern(paper);
-        bool enabled = paper is Paper.Dots or Paper.Ruled or Paper.Grid;
+        bool school = IsSchoolPaper(paper);
+        bool enabled = school || paper is Paper.Dots or Paper.Ruled or Paper.Grid;
         _root.IsVisible = enabled;
         if (!enabled)
             return;
-        double scale = zoom / Math.Pow(2, Math.Floor(Math.Log2(zoom)));
+        double scale = school
+            ? zoom / Math.Pow(2, Math.Min(0, Math.Floor(Math.Log2(zoom))))
+            : zoom / Math.Pow(2, Math.Floor(Math.Log2(zoom)));
         float size = (float)(Repeat * scale);
         float ox = (float)(((x % size) + size) % size - size),
             oy = (float)(((y % size) + size) % size - size);
         int cols = (int)Math.Ceiling((width - ox) / size),
             rows = (int)Math.Ceiling((height - oy) / size);
         _major.Color = Color.FromArgb(95, 109, 132, 144);
-        _minor.Color = Color.FromArgb((byte)(95 * (scale - 1)), 109, 132, 144);
+        _minor.Color = Color.FromArgb(school ? (byte)54 : (byte)(95 * (scale - 1)), 109, 132, 144);
         int count = rows * cols;
         while (_copies.Count < count)
         {

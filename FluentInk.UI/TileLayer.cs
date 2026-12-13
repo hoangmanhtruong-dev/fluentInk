@@ -27,6 +27,7 @@ internal sealed class TileLayer : IDisposable
     }
 
     private InkDocument _document;
+    private readonly int _capacity;
     private readonly Lazy<TileRenderer> _renderer = new();
     private readonly Dictionary<Key, LinkedListNode<Entry>> _entries = [];
     private readonly LinkedList<Entry> _lru = [];
@@ -36,9 +37,10 @@ internal sealed class TileLayer : IDisposable
     public int Cached => _entries.Count;
     public long StrokeSubmissions { get; private set; }
 
-    public TileLayer(InkDocument document)
+    public TileLayer(InkDocument document, int capacity = Capacity)
     {
         _document = document;
+        _capacity = capacity;
         View.RenderTransform = _camera;
         _document.Changed += Invalidate;
     }
@@ -57,6 +59,12 @@ internal sealed class TileLayer : IDisposable
         foreach (var node in _entries.Values)
             if (node.Value.Key.Bounds.Intersects(bounds))
                 node.Value.Dirty = true;
+    }
+
+    public void InvalidateVisibility()
+    {
+        foreach (var node in _entries.Values)
+            node.Value.Dirty = true;
     }
 
     private void Drop(Key key)
@@ -114,7 +122,7 @@ internal sealed class TileLayer : IDisposable
                 right = Math.Min(right, (int)Math.Ceiling(page.Width / size));
                 bottom = Math.Min(bottom, (int)Math.Ceiling(page.Height / size));
             }
-            if ((long)(right - left) * (bottom - top) <= Capacity)
+            if ((long)Math.Max(0, right - left) * Math.Max(0, bottom - top) <= _capacity)
                 break;
             level--;
         } while (true);
@@ -147,7 +155,7 @@ internal sealed class TileLayer : IDisposable
                 }
                 if (node == null)
                 {
-                    if (_entries.Count == Capacity)
+                    if (_entries.Count == _capacity)
                         Drop(_lru.First(e => e.Image == null).Key);
                     node = _lru.AddLast(new Entry(key, _renderer.Value.CreateTile()));
                     _entries.Add(key, node);
@@ -155,6 +163,7 @@ internal sealed class TileLayer : IDisposable
                 _renderer.Value.Draw(
                     node.Value.Tile,
                     hits.OrderByDescending(s => s.Value.DrawingAttributes.DrawAsHighlighter)
+                        .ThenBy(s => s.Layer)
                         .ThenBy(s => s.PaintOrder)
                         .ThenBy(s => s.Order)
                         .Select(s => s.Value)

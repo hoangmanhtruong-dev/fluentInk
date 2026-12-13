@@ -20,7 +20,8 @@ internal sealed partial class Workspace
         HandwritingSearchMatch Match
     );
 
-    private sealed record CachedTranscript(long Revision, HandwritingSearchEntry[] Entries);
+    private sealed record CachedTranscript(
+        (long Ink, int Visibility) Revision, HandwritingSearchEntry[] Entries);
 
     private readonly ConditionalWeakTable<
         InkDocument,
@@ -56,10 +57,10 @@ internal sealed partial class Workspace
                 InPdf
                     ? _pdfPages
                         .Select((page, index) => (page.Ink, index))
-                        .Where(page => page.Ink is { Count: > 0 })
+                        .Where(page => page.Ink is { VisibleCount: > 0 })
                         .Select(page => new InkSearchPage(page.Ink!, page.index))
                         .ToArray()
-                : _document.Count > 0 ? [new(_document, null)]
+                : _document.VisibleCount > 0 ? [new(_document, null)]
                 : [];
             using var cancellation = new CancellationTokenSource();
             var query = new TextBox { Header = "Từ hoặc cụm từ", MaxLength = 200 };
@@ -223,7 +224,7 @@ internal sealed partial class Workspace
             cancellationToken.ThrowIfCancellationRequested();
             var page = pages[i];
             var cache = _inkSearchCache.GetOrCreateValue(page.Ink);
-            long revision = page.Ink.Revision;
+            var revision = (page.Ink.Revision, page.Ink.Layers.VisibilityRevision);
             if (!cache.TryGetValue(language, out var transcript) || transcript.Revision != revision)
             {
                 status.Text = page.PdfIndex is { } index

@@ -62,6 +62,7 @@ internal sealed partial class Workspace : IDisposable
         wetLayer.Children.Add(_ink);
         _field.Children.Add(wetLayer);
         InitializeRuler();
+        InitializeTemplates();
         View.Children.Add(_field);
         var presenter = _ink.InkPresenter;
         presenter.InputDeviceTypes = CoreInputDeviceTypes.Pen | CoreInputDeviceTypes.Mouse;
@@ -143,17 +144,25 @@ internal sealed partial class Workspace : IDisposable
         try
         {
             if (!_discardNativePenStroke)
-                _document.Add(batch.Select(ToWorld).ToArray());
+                CommitNativeInk(batch);
             _discardNativePenStroke = false;
             _wet = false;
             _snap = null;
             _inkTimer.Stop();
+            UpdateWritingInput();
             Refresh();
         }
         finally
         {
             _dryer.EndDry();
         }
+    }
+
+    private void CommitNativeInk(IReadOnlyList<InkStroke> batch)
+    {
+        if (!_strokeUsesPressure || _snap != null || batch.Count != 1
+            || !TryPenGesture(batch[0], _origin, _zoom))
+            _document.Add(batch.Select(ToWorld).ToArray());
     }
 
     private Point World(Point p) => new((p.X - _x) / _zoom, (p.Y - _y) / _zoom);
@@ -166,6 +175,8 @@ internal sealed partial class Workspace : IDisposable
 
     private void Pressed(object sender, PointerRoutedEventArgs e)
     {
+        if (_zoomWriting || _templateKind != null)
+            return;
         var point = e.GetCurrentPoint(_field);
         if (TryBeginPenErase(point, point.Position))
         {
@@ -215,6 +226,8 @@ internal sealed partial class Workspace : IDisposable
 
     private void Moved(object sender, PointerRoutedEventArgs e)
     {
+        if (_zoomWriting || _templateKind != null)
+            return;
         var point = e.GetCurrentPoint(_field);
         if (MovePenErase(point, point.Position))
         {
@@ -305,7 +318,8 @@ internal sealed partial class Workspace : IDisposable
 
     private void Wheel(object sender, PointerRoutedEventArgs e)
     {
-        if (FromRuler(e) || RulerIsActive || _wet || _eraser != null || _penErasePointer != null)
+        if (FromRuler(e) || RulerIsActive || _wet || _zoomWriting || _templatePointer != null
+            || _eraser != null || _penErasePointer != null)
             return;
         var p = e.GetCurrentPoint(_field);
         Zoom(p.Position, Math.Pow(1.15, p.Properties.MouseWheelDelta / 120.0));
@@ -367,12 +381,15 @@ internal sealed partial class Workspace : IDisposable
         UpdateRuler();
         UpdateFrameVisuals(w, h);
         UpdatePresentationVisuals();
+        UpdateWritingZoom();
+        DrawTemplateOverlay(w, h);
     }
 
     public void Dispose()
     {
         CompositionTarget.Rendering -= OnFrame;
         ShutdownCommands();
+        CloseWritingZoom();
         _paperLayer.Dispose();
         _tiles.Dispose();
     }
