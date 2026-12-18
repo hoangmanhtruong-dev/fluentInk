@@ -76,3 +76,58 @@ internal sealed class VietnameseHandwritingModel : IDisposable
         _encoder.Dispose();
     }
 }
+
+public static class VietnameseModelCache
+{
+    private static readonly SemaphoreSlim Gate = new(1, 1);
+    private static readonly TimeSpan IdleTimeout = TimeSpan.FromSeconds(120);
+    private static VietnameseHandwritingModel? _cached;
+    private static string? _cachedFolder;
+    private static Timer? _idleTimer;
+
+    public static string Recognize(
+        string folder,
+        DenseTensor<float> image,
+        CancellationToken cancellationToken
+    )
+    {
+        Gate.Wait(cancellationToken);
+        try
+        {
+            _idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            if (_cached == null || !string.Equals(_cachedFolder, folder, StringComparison.OrdinalIgnoreCase))
+            {
+                _cached?.Dispose();
+                _cached = null;
+                _cached = new VietnameseHandwritingModel(folder);
+                _cachedFolder = folder;
+            }
+            return _cached.Recognize(image, cancellationToken);
+        }
+        finally
+        {
+            if (_cached != null)
+            {
+                _idleTimer ??= new Timer(_ => Release(), null, Timeout.Infinite, Timeout.Infinite);
+                _idleTimer.Change(IdleTimeout, Timeout.InfiniteTimeSpan);
+            }
+            Gate.Release();
+        }
+    }
+
+    public static void Release()
+    {
+        Gate.Wait();
+        try
+        {
+            _idleTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            _cached?.Dispose();
+            _cached = null;
+            _cachedFolder = null;
+        }
+        finally
+        {
+            Gate.Release();
+        }
+    }
+}

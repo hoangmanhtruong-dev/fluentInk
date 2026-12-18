@@ -111,21 +111,21 @@ public static class HandwritingRecognizer
                             );
                         break;
                     case HandwritingLanguage.Vietnamese:
-                        using (var model = new VietnameseHandwritingModel(VietnameseModelDirectory))
-                            foreach (var line in lines)
-                            {
-                                cancellationToken.ThrowIfCancellationRequested();
-                                text.Add(
-                                    model.Recognize(
-                                        HandwritingRaster.Render(
-                                            line,
-                                            Bounds(line),
-                                            cancellationToken
-                                        ),
+                        foreach (var line in lines)
+                        {
+                            cancellationToken.ThrowIfCancellationRequested();
+                            text.Add(
+                                VietnameseModelCache.Recognize(
+                                    VietnameseModelDirectory,
+                                    HandwritingRaster.Render(
+                                        line,
+                                        Bounds(line),
                                         cancellationToken
-                                    )
-                                );
-                            }
+                                    ),
+                                    cancellationToken
+                                )
+                            );
+                        }
                         break;
                     default:
                         throw new ArgumentOutOfRangeException(nameof(language));

@@ -4,7 +4,7 @@ param(
     [string]$IdentityName,
     [string]$Publisher,
     [string]$PublisherDisplayName,
-    [ValidatePattern('^\d+\.\d+\.\d+\.0$')][string]$Version = '0.5.0.0',
+    [ValidatePattern('^\d+\.\d+\.\d+\.0$')][string]$Version = '4.1.0.0',
     [ValidateSet('x64','arm64')][string]$Architecture = 'x64',
     [ValidatePattern('^[a-fA-F0-9]{40}$')][string]$SigningThumbprint,
     [string]$WindowsSdkBin,

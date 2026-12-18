@@ -9,14 +9,15 @@ using Item = SpatialItem<InkStroke>;
 
 public sealed class InkDocument(InkLayers? layers = null)
 {
+    public const int MaxUndoSteps = 200;
     private readonly RBush<Item> _tree = new();
     private readonly int[] _layerCounts = new int[InkLayers.Limit];
     public InkLayers Layers { get; } = layers ?? new();
 
     private sealed record Edit(Item[] Removed, Item[] Added);
 
-    private readonly Stack<Edit> _undo = new(),
-        _redo = new();
+    private readonly LinkedList<Edit> _undo = new();
+    private readonly Stack<Edit> _redo = new();
     public int Count { get; private set; }
     public int VisibleCount
     {
@@ -43,17 +44,22 @@ public sealed class InkDocument(InkLayers? layers = null)
     private long _sequence;
     public bool CanUndo => _undo.Count > 0;
     public event Action<Envelope>? Changed;
+    public event Action? UndoableCommit;
+    public event Action? HistoryCleared;
 
     private IEnumerable<Item> Visible(IEnumerable<Item> items) =>
         Layers.AllVisible ? items : items.Where(item => Layers.IsVisible(item.Layer));
 
     public IReadOnlyList<Item> Query(Envelope bounds) => Visible(_tree.Search(bounds)).ToArray();
 
+    public IReadOnlyList<Item> QueryEditable(Envelope bounds) =>
+        _tree.Search(bounds).Where(item => Layers.CanWrite(item.Layer)).ToArray();
+
     public IReadOnlyList<InkStroke> CaptureStrokes() => new StrokeSnapshot(_tree.Search().ToArray());
 
     public IReadOnlyList<InkStroke> CaptureVisibleStrokes() => new StrokeSnapshot(Visible(_tree.Search()).ToArray());
 
-    internal sealed class StrokeSnapshot : IReadOnlyList<InkStroke>
+    public sealed class StrokeSnapshot : IReadOnlyList<InkStroke>
     {
         private readonly Lazy<Item[]> _ordered;
 
@@ -65,20 +71,23 @@ public sealed class InkDocument(InkLayers? layers = null)
 
         public int Count { get; }
         public InkStroke this[int index] => _ordered.Value[index].Value;
-        internal byte[]? GetLayerIndices() => _ordered.Value.Any(item => item.Layer != 0)
+        public byte[]? GetLayerIndices() => _ordered.Value.Any(item => item.Layer != 0)
             ? _ordered.Value.Select(item => item.Layer).ToArray() : null;
         public IEnumerator<InkStroke> GetEnumerator() => _ordered.Value.Select(item => item.Value).GetEnumerator();
         System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
     }
 
-    public void Add(IEnumerable<InkStroke> strokes)
+    public Item[] AddWithItems(IEnumerable<InkStroke> strokes)
     {
         if (Layers.Active is not { } layer)
-            return;
+            return [];
         var items = strokes.Select(s => Create(++_sequence, s, layer)).ToArray();
         if (items.Length > 0)
             Commit(new([], items));
+        return items;
     }
+
+    public void Add(IEnumerable<InkStroke> strokes) => _ = AddWithItems(strokes);
 
     private static Item Create(long order, InkStroke stroke, byte layer, long? paintOrder = null)
     {
@@ -99,6 +108,53 @@ public sealed class InkDocument(InkLayers? layers = null)
         Commit(new(items.ToArray(), added));
     }
 
+    public void MoveToLayer(IReadOnlyList<Item> items, byte targetLayer)
+    {
+        if (items.Count == 0 || targetLayer >= Layers.Items.Count)
+            return;
+        var added = items
+            .Select(i => Create(i.Order, i.Value.Clone(), targetLayer, i.PaintOrder))
+            .ToArray();
+        Commit(new(items.ToArray(), added));
+    }
+
+    public void RemapLayers(byte[] oldToNew)
+    {
+        var existing = _tree.Search().ToArray();
+        if (existing.Length == 0)
+        {
+            _undo.Clear();
+            _redo.Clear();
+            return;
+        }
+        var updated = new List<Item>(existing.Length);
+        var bounds = existing[0].Envelope;
+        foreach (var item in existing)
+        {
+            bounds = bounds.Extend(item.Envelope);
+            byte mapped = item.Layer < oldToNew.Length ? oldToNew[item.Layer] : item.Layer;
+            if (mapped == byte.MaxValue)
+                continue;
+            updated.Add(new Item(item.Order, item.Value, item.Envelope, item.PaintOrder, mapped));
+        }
+        _tree.Clear();
+        Array.Clear(_layerCounts);
+        if (updated.Count > 0)
+        {
+            _tree.BulkLoad(updated);
+            foreach (var item in updated)
+                _layerCounts[item.Layer]++;
+        }
+        Count = updated.Count;
+        _undo.Clear();
+        _redo.Clear();
+        _eraseRemoved.Clear();
+        _eraseAdded.Clear();
+        Revision++;
+        Changed?.Invoke(bounds);
+        HistoryCleared?.Invoke();
+    }
+
     public void Load(IEnumerable<InkStroke> strokes, IReadOnlyList<byte>? indices = null)
     {
         var snapshot = strokes as IReadOnlyList<InkStroke> ?? strokes.ToArray();
@@ -109,13 +165,22 @@ public sealed class InkDocument(InkLayers? layers = null)
         _redo.Clear();
         _eraseRemoved.Clear();
         _eraseAdded.Clear();
+        HistoryCleared?.Invoke();
     }
 
     private void Commit(Edit edit)
     {
         Apply(edit);
-        _undo.Push(edit);
+        PushUndo(edit);
         _redo.Clear();
+        UndoableCommit?.Invoke();
+    }
+
+    private void PushUndo(Edit edit)
+    {
+        _undo.AddLast(edit);
+        while (_undo.Count > MaxUndoSteps)
+            _undo.RemoveFirst();
     }
 
     private void Apply(Edit edit)
@@ -151,7 +216,7 @@ public sealed class InkDocument(InkLayers? layers = null)
             Math.Max(start.X, end.X) + radius,
             Math.Max(start.Y, end.Y) + radius
         );
-        var candidates = Query(area);
+        var candidates = QueryEditable(area);
         if (candidates.Count == 0)
             return;
         var removed = new List<Item>();
@@ -213,16 +278,19 @@ public sealed class InkDocument(InkLayers? layers = null)
     {
         if (_eraseRemoved.Count == 0)
             return;
-        _undo.Push(new(_eraseRemoved.ToArray(), _eraseAdded.ToArray()));
+        PushUndo(new(_eraseRemoved.ToArray(), _eraseAdded.ToArray()));
         _redo.Clear();
         _eraseRemoved.Clear();
         _eraseAdded.Clear();
+        UndoableCommit?.Invoke();
     }
 
     public void Undo()
     {
-        if (!_undo.TryPop(out var edit))
+        if (_undo.Last is not { } node)
             return;
+        var edit = node.Value;
+        _undo.RemoveLast();
         Apply(new(edit.Added, edit.Removed));
         _redo.Push(edit);
     }
@@ -232,6 +300,6 @@ public sealed class InkDocument(InkLayers? layers = null)
         if (!_redo.TryPop(out var edit))
             return;
         Apply(edit);
-        _undo.Push(edit);
+        PushUndo(edit);
     }
 }

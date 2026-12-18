@@ -1,7 +1,7 @@
 using System.IO;
 using FluentInk.PdfEngine;
+using FluentInk.UI.Services;
 using Microsoft.Win32;
-using W = System.Windows;
 
 namespace FluentInk.UI;
 
@@ -13,7 +13,13 @@ internal sealed partial class Workspace
             return;
         if (!_pdfPages.Any(page => page.Ink?.VisibleCount > 0))
         {
-            W.MessageBox.Show(_window, "PDF chưa có nét viết hoặc tô sáng để tóm tắt.", "FluentInk");
+            await Run(async () => await ShowNotice(Notice(
+                Loc.T("PdfSummary.EmptyTitle"),
+                Loc.T("PdfSummary.EmptyBody"),
+                NoticeTone.Warning,
+                Loc.T("Common.Close"),
+                subtitle: Loc.T("Menu.ExportPdfSummary")
+            )));
             return;
         }
         var picker = new SaveFileDialog
@@ -25,7 +31,16 @@ internal sealed partial class Workspace
             FileName = Path.GetFileNameWithoutExtension(_pdfProjectPath ?? _pdfName) + "-tom-tat.pdf",
         };
         if (picker.ShowDialog(_window) == true)
-            await Run(() => WritePdfSummary(picker.FileName));
+        {
+            bool written = false;
+            await Run(async () =>
+            {
+                await WritePdfSummary(picker.FileName);
+                written = true;
+            });
+            if (written && !_closeAfterOperation)
+                ShowToast(Loc.T("Toast.Exported"), NoticeTone.Success, Loc.T("Common.OpenFolder"), () => ErrorDiagnostics.RevealFile(picker.FileName), 4200);
+        }
     }
 
     private Task WritePdfSummary(string target)

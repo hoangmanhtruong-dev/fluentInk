@@ -1,8 +1,6 @@
 using FluentInk.InkEngine;
-using FluentInk.PdfEngine;
-using Windows.Foundation;
+using FluentInk.UI.Services;
 using Windows.Storage.Streams;
-using Windows.UI;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Controls.Primitives;
@@ -27,7 +25,8 @@ internal sealed partial class Workspace
         public string Caption => $"Trang {Index + 1}";
         public string Detail =>
             Sheet.Bookmark ?? (Sheet.SourceIndex == null ? "Trang A4 chèn" : "");
-        public string InkStatus => Sheet.Ink is { VisibleCount: > 0 } ? "Có ghi chú" : "";
+        public string InkStatus =>
+            (Sheet.Ink is { VisibleCount: > 0 } || Sheet.Objects is { Count: > 0 }) ? "Có ghi chú" : "";
     }
 
     private sealed record ThumbnailRequest(Image Image, CancellationTokenSource Cancellation);
@@ -37,7 +36,7 @@ internal sealed partial class Workspace
     private Border? _pdfPagePane;
     private ListView? _pdfPageList;
     private TextBlock? _pdfEmptyList;
-    private Button? _pdfBookmarkButton;
+    private Button? _pdfBookmarkButton, _pdfMoveUpBtn, _pdfMoveDownBtn, _pdfDeleteInsertedBtn;
     private PdfPageFilter _pdfFilter;
     private bool _pdfPaneOpen;
     private bool _presentationPdfPaneOpen;
@@ -54,7 +53,7 @@ internal sealed partial class Workspace
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Margin = new Thickness(5, 4, 5, 4),
-            ItemsSource = new[] { "Tất cả trang", "Bookmark", "Trang đã ghi chú" },
+            ItemsSource = new[] { Loc.T("Pdf.AllPages"), Loc.T("Pdf.Bookmarks"), Loc.T("Pdf.Annotated") },
         };
         Windows.UI.Xaml.Automation.AutomationProperties.SetName(filters, "Lọc trang PDF");
         filters.SelectedIndex = 0;
@@ -121,9 +120,15 @@ internal sealed partial class Workspace
         panel.Children.Add(_pdfEmptyList);
 
         var actions = Row();
-        _pdfBookmarkButton = Button("Bookmark trang này", "\uE734", EditPdfBookmark);
+        _pdfBookmarkButton = Button(Loc.T("Pdf.BookmarkPage"), "\uE734", EditPdfBookmark);
+        _pdfMoveUpBtn = Button(Loc.T("Pdf.MoveUp"), "\uE74A", () => MoveInsertedPdfPage(-1));
+        _pdfMoveDownBtn = Button(Loc.T("Pdf.MoveDown"), "\uE74B", () => MoveInsertedPdfPage(1));
+        _pdfDeleteInsertedBtn = Button(Loc.T("Pdf.DeleteInserted"), "\uE74D", DeleteInsertedPdfPage);
         actions.Children.Add(_pdfBookmarkButton);
-        actions.Children.Add(Button("Ẩn thanh trang", "\uE8BB", TogglePdfPages));
+        actions.Children.Add(_pdfMoveUpBtn);
+        actions.Children.Add(_pdfMoveDownBtn);
+        actions.Children.Add(_pdfDeleteInsertedBtn);
+        actions.Children.Add(Button(Loc.T("Pdf.HidePane"), "\uE8BB", TogglePdfPages));
         Grid.SetRow(actions, 2);
         panel.Children.Add(actions);
 
@@ -156,6 +161,15 @@ internal sealed partial class Workspace
         bool visible = InPdf && (Presenting ? _presentationPdfPaneOpen : _pdfPaneOpen);
         _pdfPagePane.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
         _pdfBookmarkButton!.Visibility = Presenting ? Visibility.Collapsed : Visibility.Visible;
+        bool isInserted = InPdf && !Presenting && _pdfIndex >= 0 && _pdfIndex < _pdfPages.Count && _pdfPages[_pdfIndex].SourceIndex == null;
+        _pdfMoveUpBtn!.Visibility = _pdfMoveDownBtn!.Visibility = _pdfDeleteInsertedBtn!.Visibility =
+            isInserted ? Visibility.Visible : Visibility.Collapsed;
+        if (isInserted)
+        {
+            _pdfMoveUpBtn.IsEnabled = _pdfIndex > 0;
+            _pdfMoveDownBtn.IsEnabled = _pdfIndex < _pdfPages.Count - 1;
+            _pdfDeleteInsertedBtn.IsEnabled = _pdfPages.Count > 1;
+        }
         if (!visible)
         {
             StopPdfThumbnails();
@@ -189,7 +203,7 @@ internal sealed partial class Workspace
                 _pdfFilter switch
                 {
                     PdfPageFilter.Bookmarks => row.Sheet.Bookmark != null,
-                    PdfPageFilter.Annotated => row.Sheet.Ink is { VisibleCount: > 0 },
+                    PdfPageFilter.Annotated => row.Sheet.Ink is { VisibleCount: > 0 } || row.Sheet.Objects is { Count: > 0 },
                     _ => true,
                 }
             )
@@ -228,7 +242,7 @@ internal sealed partial class Workspace
         if (
             _pdfPageList?.ItemsSource is PdfPageRow[] rows
             && _pdfFilter == PdfPageFilter.Annotated
-            && (sheet.Ink is { VisibleCount: > 0 }) != rows.Any(row => row.Sheet == sheet)
+            && (sheet.Ink is { VisibleCount: > 0 } || sheet.Objects is { Count: > 0 }) != rows.Any(row => row.Sheet == sheet)
         )
             ApplyPdfFilter();
     }
@@ -246,16 +260,18 @@ internal sealed partial class Workspace
                 PlaceholderText = "Tên bookmark",
                 MaxLength = PdfProjectFile.MaxBookmarkLength,
             };
-            var dialog = new ContentDialog
-            {
-                XamlRoot = View.XamlRoot,
-                Content = name,
-                Title = $"Bookmark trang {_pdfIndex + 1}",
-                PrimaryButtonText = "Lưu",
-                SecondaryButtonText = page.Bookmark == null ? "" : "Xóa bookmark",
-                CloseButtonText = "Hủy",
-                DefaultButton = ContentDialogButton.Primary,
-            };
+            var dialog = FeatureDialog(
+                $"Bookmark trang {_pdfIndex + 1}",
+                Loc.T("Sub.PdfBookmark"),
+                "\uE8A4",
+                Windows.UI.Color.FromArgb(255, 202, 114, 24),
+                name,
+                primary: Loc.T("Common.Save"),
+                secondary: page.Bookmark == null ? "" : "Xóa bookmark",
+                close: Loc.T("Common.Cancel"),
+                defaultButton: ContentDialogButton.Primary,
+                minWidth: 340
+            );
             var result = await dialog.ShowAsync();
             if (result == ContentDialogResult.None)
                 return;

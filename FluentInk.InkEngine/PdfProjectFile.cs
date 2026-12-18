@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using FluentInk.Core;
 using Windows.UI.Input.Inking;
 
 namespace FluentInk.InkEngine;
@@ -11,14 +12,17 @@ public sealed record PdfProjectPage(
     double Height,
     string? Bookmark,
     IReadOnlyList<InkStroke> Strokes,
-    IReadOnlyList<byte>? LayerIndices = null
+    IReadOnlyList<byte>? LayerIndices = null,
+    int Rotation = 0,
+    IReadOnlyList<CanvasObject>? Objects = null
 );
 
 public sealed record PdfProjectContent(
     string SourceName,
     int CurrentPage,
     IReadOnlyList<PdfProjectPage> Pages,
-    InkLayerState? Layers = null
+    InkLayerState? Layers = null,
+    IReadOnlyDictionary<string, byte[]>? Assets = null
 );
 
 public sealed class PdfProjectAsset : IDisposable
@@ -42,6 +46,7 @@ public static class PdfProjectFile
 {
     private const string ManifestEntry = "pdf-project.json";
     private const string SourceEntry = "assets/source.pdf";
+    private const string ImagePrefix = "assets/images/";
     private const long MaxSourceBytes = 4L * 1024 * 1024 * 1024;
     private const int MaxPages = 20_000;
     private const int MaxStrokes = 1_000_000;
@@ -53,7 +58,9 @@ public static class PdfProjectFile
         double Width,
         double Height,
         string? Bookmark,
-        int StrokeCount
+        int StrokeCount,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] int Rotation = 0,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<CanvasObject>? Objects = null
     );
 
     private sealed record Manifest(
@@ -63,6 +70,38 @@ public static class PdfProjectFile
         PageInfo[] Pages,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InkLayerState? Layers = null
     );
+
+    public static int CleanupOrphanTempFiles()
+    {
+        int removed = 0;
+        try
+        {
+            var cutoff = DateTime.UtcNow.AddSeconds(-10);
+            foreach (var pattern in new[] { "FluentInk-source-*.pdf", "FluentInk-source-*.cache" })
+            {
+                foreach (var file in Directory.EnumerateFiles(Path.GetTempPath(), pattern))
+                {
+                    try
+                    {
+                        if (File.GetLastWriteTimeUtc(file) > cutoff)
+                            continue;
+                        using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                        {
+                        }
+                        File.Delete(file);
+                        removed++;
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                    }
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+        }
+        return removed;
+    }
 
     public static bool IsProject(string path, FinkProtection? protection = null)
     {
@@ -82,8 +121,15 @@ public static class PdfProjectFile
         string? previous = null, FinkProtection? protection = null) =>
         Task.Run(() =>
         {
+            bool hasObjects = content.Pages.Any(p => p.Objects is { Count: > 0 });
+            bool hasRotations = content.Pages.Any(p => ((p.Rotation % 360) + 360) % 360 != 0);
+            bool hasLockedLayers = content.Layers?.Layers.Any(l => l.Locked) == true;
+            int version = (hasObjects || hasRotations || hasLockedLayers)
+                ? 3
+                : (content.Layers == null ? 1 : 2);
+
             var manifest = new Manifest(
-                content.Layers == null ? 1 : 2,
+                version,
                 content.SourceName,
                 content.CurrentPage,
                 content
@@ -92,12 +138,36 @@ public static class PdfProjectFile
                         p.Width,
                         p.Height,
                         p.Bookmark,
-                        p.Strokes.Count
+                        p.Strokes.Count,
+                        ((p.Rotation % 360) + 360) % 360,
+                        p.Objects is { Count: > 0 } ? p.Objects.ToArray() : null
                     ))
                     .ToArray(),
                 content.Layers
             );
             Validate(manifest);
+
+            var referencedAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in content.Pages)
+                if (p.Objects != null)
+                    foreach (var obj in p.Objects)
+                        if (obj.Kind == CanvasObjectKind.Image && obj.AssetName != null)
+                            referencedAssets.Add(obj.AssetName);
+
+            if (referencedAssets.Count > 0)
+            {
+                long assetBytes = 0;
+                foreach (var name in referencedAssets)
+                {
+                    if (content.Assets == null || !content.Assets.TryGetValue(name, out var bytes)
+                        || (long)bytes.Length is <= 0 or > CanvasAssetStore.MaxSingleAssetBytes)
+                        throw new InvalidDataException("Thiếu hoặc sai dữ liệu ảnh trong dự án PDF.");
+                    assetBytes += bytes.Length;
+                    if (assetBytes > CanvasAssetStore.MaxTotalAssetBytes)
+                        throw new InvalidDataException("Tổng dung lượng ảnh vượt giới hạn.");
+                }
+            }
+
             string temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
@@ -138,6 +208,17 @@ public static class PdfProjectFile
                                 .CreateEntry(InkEntry(i), CompressionLevel.Fastest)
                                 .Open();
                             VectorCodec.Write(ink, strokes, manifest.Layers?.Layers.Count ?? 0, page.LayerIndices);
+                        }
+                        if (content.Assets != null)
+                        {
+                            foreach (var name in referencedAssets)
+                            {
+                                var bytes = content.Assets[name];
+                                using var img = archive
+                                    .CreateEntry(ImagePrefix + name, CompressionLevel.NoCompression)
+                                    .Open();
+                                img.Write(bytes, 0, bytes.Length);
+                            }
                         }
                     }
                     if (protection == null)
@@ -182,6 +263,7 @@ public static class PdfProjectFile
 
             var pages = new PdfProjectPage[manifest.Pages.Length];
             long inkBytes = 0;
+            var referencedAssets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < pages.Length; i++)
             {
                 var info = manifest.Pages[i];
@@ -194,7 +276,35 @@ public static class PdfProjectFile
                     using var ink = entry.Open();
                     strokes = VectorCodec.Read(ink, info.StrokeCount, manifest.Layers?.Layers.Count ?? 0, out indices);
                 }
-                pages[i] = new(info.SourceIndex, info.Width, info.Height, info.Bookmark, strokes, indices);
+                if (info.Objects != null)
+                    foreach (var obj in info.Objects)
+                        if (obj.Kind == CanvasObjectKind.Image && obj.AssetName != null)
+                            referencedAssets.Add(obj.AssetName);
+                pages[i] = new(info.SourceIndex, info.Width, info.Height, info.Bookmark, strokes, indices, info.Rotation, info.Objects);
+            }
+
+            Dictionary<string, byte[]>? assets = null;
+            if (referencedAssets.Count > 0)
+            {
+                assets = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+                long totalAssetBytes = 0;
+                foreach (var name in referencedAssets)
+                {
+                    if (!CanvasAssetStore.IsValidAssetName(name))
+                        throw new InvalidDataException("Tên ảnh không hợp lệ.");
+                    var assetEntry = Entry(archive, ImagePrefix + name, CanvasAssetStore.MaxSingleAssetBytes);
+                    if (assetEntry.Length <= 0)
+                        throw new InvalidDataException("Ảnh dự án PDF bị rỗng.");
+                    totalAssetBytes += assetEntry.Length;
+                    if (totalAssetBytes > CanvasAssetStore.MaxTotalAssetBytes)
+                        throw new InvalidDataException("Tổng dung lượng ảnh vượt giới hạn.");
+                    using var s = assetEntry.Open();
+                    using var ms = new MemoryStream((int)assetEntry.Length);
+                    s.CopyTo(ms);
+                    if (ms.Length != assetEntry.Length)
+                        throw new InvalidDataException("Dữ liệu ảnh bị thiếu.");
+                    assets[name] = ms.ToArray();
+                }
             }
 
             var source = Entry(archive, SourceEntry, MaxSourceBytes);
@@ -243,7 +353,7 @@ public static class PdfProjectFile
                     assetProtection.Write(output, CopySource);
                 return (
                     new PdfProjectAsset(extracted, assetProtection),
-                    new PdfProjectContent(manifest.SourceName, manifest.CurrentPage, pages, manifest.Layers)
+                    new PdfProjectContent(manifest.SourceName, manifest.CurrentPage, pages, manifest.Layers, assets)
                 );
             }
             catch
@@ -266,8 +376,8 @@ public static class PdfProjectFile
     private static void Validate(Manifest manifest)
     {
         if (
-            (manifest.Version != 1 && manifest.Version != 2)
-            || (manifest.Version == 2) != (manifest.Layers != null)
+            manifest.Version is < 1 or > 3
+            || (manifest.Version == 2 && manifest.Layers == null)
             || string.IsNullOrWhiteSpace(manifest.SourceName)
             || manifest.SourceName.Length > 255
             || Path.GetFileName(manifest.SourceName) != manifest.SourceName
@@ -280,6 +390,7 @@ public static class PdfProjectFile
         if (manifest.Layers != null)
             InkLayers.Validate(manifest.Layers);
 
+        int layerCount = manifest.Layers?.Layers.Count ?? 1;
         int sourceIndex = 0;
         long strokes = 0;
         foreach (var page in manifest.Pages)
@@ -292,8 +403,17 @@ public static class PdfProjectFile
                 || page.StrokeCount < 0
                 || (strokes += page.StrokeCount) > MaxStrokes
                 || (page.SourceIndex is int index && index != sourceIndex++)
+                || page.Rotation is not (0 or 90 or 180 or 270)
             )
                 throw new InvalidDataException("Thông tin trang dự án PDF không hợp lệ.");
+            if (page.Objects != null)
+            {
+                if (page.Objects.Count > CanvasObject.MaxPerPage)
+                    throw new InvalidDataException("Quá nhiều đối tượng trên trang PDF.");
+                foreach (var obj in page.Objects)
+                    if (obj == null || !obj.IsValid(layerCount))
+                        throw new InvalidDataException("Đối tượng trên trang PDF không hợp lệ.");
+            }
         }
         if (sourceIndex == 0)
             throw new InvalidDataException("Dự án thiếu trang PDF nguồn.");

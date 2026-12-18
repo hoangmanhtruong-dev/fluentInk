@@ -4,5 +4,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../FluentInk.InkEngine/FluentInk.InkEngine.csproj" />
+    <ProjectReference Include="../../FluentInk.PdfEngine/FluentInk.PdfEngine.csproj" />
   </ItemGroup>
 </Project>

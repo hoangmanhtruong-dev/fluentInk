@@ -1,13 +1,19 @@
+using System.Text.Json.Serialization;
+
 namespace FluentInk.InkEngine;
 
-public sealed record InkLayer(string Name, bool Visible);
+public sealed record InkLayer(
+    string Name,
+    bool Visible,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Locked = false
+);
 public sealed record InkLayerState(IReadOnlyList<InkLayer> Layers, byte? Active);
 
 public sealed class InkLayers
 {
     public const int Limit = 32;
     public const int MaxNameLength = 60;
-    private static readonly InkLayer Default = new("Mực", true);
+    private static readonly InkLayer Default = new("Mực", true, false);
     private readonly List<InkLayer> _layers = [Default];
     public IReadOnlyList<InkLayer> Items { get; }
     public byte? Active { get; private set; } = 0;
@@ -28,6 +34,10 @@ public sealed class InkLayers
 
     public bool IsVisible(byte index) => _layers[index].Visible;
 
+    public bool IsLocked(byte index) => _layers[index].Locked;
+
+    public bool CanWrite(byte index) => _layers[index].Visible && !_layers[index].Locked;
+
     public InkLayerState? Capture() =>
         _layers.Count == 1 && _layers[0] == Default ? null : new(_layers.ToArray(), Active);
 
@@ -35,7 +45,7 @@ public sealed class InkLayers
     {
         if (_layers.Count >= Limit)
             throw new InvalidOperationException("Tài liệu đã đạt giới hạn lớp mực.");
-        _layers.Add(new(Normalize(name), true));
+        _layers.Add(new(Normalize(name), true, false));
         Active = (byte)(_layers.Count - 1);
     }
 
@@ -50,7 +60,7 @@ public sealed class InkLayers
 
     public bool Activate(byte index)
     {
-        if (!IsVisible(index) || Active == index)
+        if (!CanWrite(index) || Active == index)
             return false;
         Active = index;
         return true;
@@ -60,12 +70,95 @@ public sealed class InkLayers
     {
         _layers[index] = _layers[index] with { Visible = !IsVisible(index) };
         AllVisible = _layers.All(layer => layer.Visible);
-        if (Active is not { } active || !IsVisible(active))
+        EnsureValidActive();
+        VisibilityRevision++;
+    }
+
+    public void ToggleLock(byte index)
+    {
+        _layers[index] = _layers[index] with { Locked = !IsLocked(index) };
+        EnsureValidActive();
+    }
+
+    public byte[] Move(byte from, byte to)
+    {
+        if (from >= _layers.Count || to >= _layers.Count)
+            throw new ArgumentOutOfRangeException(nameof(from));
+        int count = _layers.Count;
+        var map = new byte[count];
+        for (int i = 0; i < count; i++)
+            map[i] = (byte)i;
+        if (from == to)
+            return map;
+
+        var moved = _layers[from];
+        _layers.RemoveAt(from);
+        _layers.Insert(to, moved);
+
+        for (int i = 0; i < count; i++)
         {
-            int next = _layers.FindIndex(layer => layer.Visible);
+            if (i == from)
+                map[i] = to;
+            else if (from < to && i > from && i <= to)
+                map[i] = (byte)(i - 1);
+            else if (to < from && i >= to && i < from)
+                map[i] = (byte)(i + 1);
+        }
+        if (Active is { } active)
+            Active = map[active];
+        VisibilityRevision++;
+        return map;
+    }
+
+    public byte[] Delete(byte index)
+    {
+        if (_layers.Count <= 1)
+            throw new InvalidOperationException("Không thể xóa lớp mực cuối cùng.");
+        if (index >= _layers.Count)
+            throw new ArgumentOutOfRangeException(nameof(index));
+        int count = _layers.Count;
+        var map = new byte[count];
+        for (int i = 0; i < count; i++)
+            map[i] = i == index ? byte.MaxValue : (byte)(i > index ? i - 1 : i);
+        _layers.RemoveAt(index);
+        AllVisible = _layers.All(layer => layer.Visible);
+        Active = Active is { } active && map[active] != byte.MaxValue ? map[active] : null;
+        EnsureValidActive();
+        VisibilityRevision++;
+        return map;
+    }
+
+    public byte[] MergeDown(byte index)
+    {
+        if (index == 0 || index >= _layers.Count)
+            throw new ArgumentOutOfRangeException(nameof(index));
+        int count = _layers.Count;
+        var map = new byte[count];
+        for (int i = 0; i < count; i++)
+            map[i] = i == index ? (byte)(index - 1) : (byte)(i > index ? i - 1 : i);
+        var upper = _layers[index];
+        var lower = _layers[index - 1];
+        _layers[index - 1] = lower with
+        {
+            Visible = lower.Visible || upper.Visible,
+            Locked = lower.Locked && upper.Locked,
+        };
+        _layers.RemoveAt(index);
+        AllVisible = _layers.All(layer => layer.Visible);
+        if (Active is { } active)
+            Active = map[active];
+        EnsureValidActive();
+        VisibilityRevision++;
+        return map;
+    }
+
+    private void EnsureValidActive()
+    {
+        if (Active is not { } active || !CanWrite(active))
+        {
+            int next = _layers.FindIndex(layer => layer.Visible && !layer.Locked);
             Active = next < 0 ? null : (byte)next;
         }
-        VisibilityRevision++;
     }
 
     private static bool ValidName(string? name) =>
@@ -82,8 +175,8 @@ public sealed class InkLayers
         if (state.Layers is not { Count: >= 1 and <= Limit }
             || state.Layers.Any(layer => !ValidName(layer?.Name))
             || (state.Active is { } active
-                ? active >= state.Layers.Count || !state.Layers[active].Visible
-                : state.Layers.Any(layer => layer.Visible)))
+                ? active >= state.Layers.Count || !state.Layers[active].Visible || state.Layers[active].Locked
+                : state.Layers.Any(layer => layer.Visible && !layer.Locked)))
             throw new InvalidDataException("Dữ liệu lớp mực không hợp lệ.");
     }
 

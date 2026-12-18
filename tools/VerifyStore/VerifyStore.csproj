@@ -1,4 +1,19 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>Exe</OutputType></PropertyGroup>
-  <ItemGroup><Compile Include="../../FluentInk.UI/Commerce/PremiumEntitlement.cs" Link="PremiumEntitlement.cs" /></ItemGroup>
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <UseWPF>true</UseWPF>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../FluentInk.Core/FluentInk.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <Compile Include="../../FluentInk.UI/Commerce/PremiumEntitlement.cs" Link="PremiumEntitlement.cs" />
+    <Compile Include="../../FluentInk.UI/Services/Loc.cs" Link="Loc.cs" />
+    <Compile Include="../../FluentInk.UI/Services/Loc.CjkEs.cs" Link="Loc.CjkEs.cs" />
+    <Compile Include="../../FluentInk.UI/Services/AiModels.cs" Link="AiModels.cs" />
+    <Compile Include="../../FluentInk.UI/Services/AiAgentActionParser.cs" Link="AiAgentActionParser.cs" />
+    <Compile Include="../../FluentInk.UI/Services/LatexMathRenderer.cs" Link="LatexMathRenderer.cs" />
+    <Compile Include="../../FluentInk.UI/Services/FileMenuLogic.cs" Link="FileMenuLogic.cs" />
+    <Compile Include="../../FluentInk.UI/LibraryStore.cs" Link="LibraryStore.cs" />
+  </ItemGroup>
 </Project>

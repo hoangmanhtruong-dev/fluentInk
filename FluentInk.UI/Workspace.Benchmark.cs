@@ -98,7 +98,7 @@ internal sealed partial class Workspace
             builder.SetDefaultDrawingAttributes(
                 new()
                 {
-                    Color = _paper == Paper.Oled ? Colors.White : Palette[0],
+                    Color = IsDarkBoard ? Colors.White : Palette[0],
                     Size = new Size(2, 2),
                 }
             );
@@ -124,6 +124,7 @@ internal sealed partial class Workspace
                     );
             }
             _a4 = false;
+            _pageFormat = FluentInk.Core.PageFormat.Infinite;
             _document.Add(strokes);
             Refresh();
         });

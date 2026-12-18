@@ -1,5 +1,6 @@
 using System.IO;
 using FluentInk.InkEngine;
+using FluentInk.UI.Services;
 using Windows.Foundation;
 using Windows.UI;
 using Windows.UI.Input.Inking;
@@ -99,41 +100,244 @@ internal sealed partial class Workspace
         InkTemplateKind? choice = null;
         await Run(async () =>
         {
-            var list = new ListBox
+            var allKinds = Enum.GetValues<InkTemplateKind>();
+            InkTemplateCategory? activeCategory = null;
+            InkTemplateKind? selectedKind = allKinds[0];
+
+            var grid = new Grid
             {
-                ItemsSource = new[] { "→  Mũi tên", "□  Khung", "✓  Dấu kiểm", "☆  Ngôi sao", "⠿  Lưới điểm" },
-                SelectedIndex = 0,
-                MinWidth = 250,
+                ColumnSpacing = 8,
+                RowSpacing = 8,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
             };
+            const int Columns = 4;
+            for (int c = 0; c < Columns; c++)
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            var gridScroll = new ScrollViewer
+            {
+                Content = grid,
+                MaxHeight = 320,
+                MinWidth = 490,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            };
+
+            var catRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+            };
+            var catButtons = new List<(InkTemplateCategory? Cat, Button Btn)>();
+            ContentDialog? dialog = null;
+
+            FrameworkElement BuildTemplateCard(InkTemplateKind kind, bool selected, Action onSelect, Action onDouble)
+            {
+                var stack = new StackPanel
+                {
+                    Spacing = 5,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                };
+                var previewCanvas = new Canvas
+                {
+                    Width = 88,
+                    Height = 52,
+                    IsHitTestVisible = false,
+                };
+
+                var paths = InkTemplate.Paths(kind, new Point(10, 6), new Point(78, 46), 0);
+                if (paths.Length > 0)
+                {
+                    double minX = double.MaxValue, minY = double.MaxValue;
+                    double maxX = double.MinValue, maxY = double.MinValue;
+                    foreach (var path in paths)
+                    {
+                        foreach (var pt in path)
+                        {
+                            minX = Math.Min(minX, pt.X);
+                            minY = Math.Min(minY, pt.Y);
+                            maxX = Math.Max(maxX, pt.X);
+                            maxY = Math.Max(maxY, pt.Y);
+                        }
+                    }
+                    double spanW = Math.Max(1, maxX - minX);
+                    double spanH = Math.Max(1, maxY - minY);
+                    double scale = Math.Min(74.0 / spanW, 42.0 / spanH);
+                    double ox = (88.0 - spanW * scale) / 2.0 - minX * scale;
+                    double oy = (52.0 - spanH * scale) / 2.0 - minY * scale;
+
+                    var geo = new PathGeometry();
+                    foreach (var path in paths)
+                    {
+                        if (path.Length == 0) continue;
+                        var scaled = path.Select(pt => new Point(pt.X * scale + ox, pt.Y * scale + oy)).ToArray();
+                        if (scaled.Length == 1)
+                        {
+                            AddPreviewPath(geo, [scaled[0], new Point(scaled[0].X + 1.5, scaled[0].Y + 0.5)]);
+                        }
+                        else
+                        {
+                            AddPreviewPath(geo, scaled);
+                        }
+                    }
+                    previewCanvas.Children.Add(new ShapePath
+                    {
+                        Data = geo,
+                        Stroke = selected ? _theme.AccentBrush : _theme.TextPrimary,
+                        StrokeThickness = kind == InkTemplateKind.DotGrid ? 2.6 : 1.7,
+                        StrokeStartLineCap = PenLineCap.Round,
+                        StrokeEndLineCap = PenLineCap.Round,
+                        StrokeLineJoin = PenLineJoin.Round,
+                    });
+                }
+
+                var label = new TextBlock
+                {
+                    Text = Loc.T($"Template.{kind}"),
+                    FontSize = 11.5,
+                    FontWeight = selected ? Windows.UI.Text.FontWeights.SemiBold : Windows.UI.Text.FontWeights.Normal,
+                    Foreground = selected ? _theme.TextPrimary : _theme.TextSecondary,
+                    TextAlignment = TextAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxWidth = 104,
+                };
+                stack.Children.Add(previewCanvas);
+                stack.Children.Add(label);
+
+                var cardBtn = new Button
+                {
+                    Content = stack,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                    Padding = new Thickness(6, 8, 6, 8),
+                    CornerRadius = new CornerRadius(10),
+                    Background = selected
+                        ? _theme.ActiveChip
+                        : Brush(Color.FromArgb(_theme.IsDark ? (byte)20 : (byte)10, 128, 140, 148)),
+                    BorderBrush = selected ? _theme.AccentBrush : _theme.DockBorder,
+                    BorderThickness = new Thickness(selected ? 1.8 : 1),
+                };
+                cardBtn.Click += (_, _) => onSelect();
+                cardBtn.DoubleTapped += (_, e) =>
+                {
+                    e.Handled = true;
+                    onDouble();
+                };
+                Windows.UI.Xaml.Automation.AutomationProperties.SetName(cardBtn, Loc.T($"Template.{kind}"));
+                return cardBtn;
+            }
+
+            void RebuildGrid()
+            {
+                grid.Children.Clear();
+                grid.RowDefinitions.Clear();
+                var filtered = allKinds
+                    .Where(k => !activeCategory.HasValue || InkTemplate.CategoryOf(k) == activeCategory.Value)
+                    .ToList();
+                if (filtered.Count > 0 && (!selectedKind.HasValue || !filtered.Contains(selectedKind.Value)))
+                    selectedKind = filtered[0];
+
+                int rows = (filtered.Count + Columns - 1) / Columns;
+                for (int r = 0; r < rows; r++)
+                    grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+                for (int i = 0; i < filtered.Count; i++)
+                {
+                    var kind = filtered[i];
+                    var card = BuildTemplateCard(
+                        kind,
+                        selectedKind == kind,
+                        onSelect: () =>
+                        {
+                            selectedKind = kind;
+                            RebuildGrid();
+                        },
+                        onDouble: () =>
+                        {
+                            if (!_document.Layers.Active.HasValue)
+                                return;
+                            choice = kind;
+                            dialog?.Hide();
+                        }
+                    );
+                    Grid.SetRow(card, i / Columns);
+                    Grid.SetColumn(card, i % Columns);
+                    grid.Children.Add(card);
+                }
+
+                foreach (var (cat, b) in catButtons)
+                {
+                    bool selected = cat == activeCategory;
+                    b.Background = selected ? _theme.ActiveChip : Brush(Colors.Transparent);
+                    b.BorderBrush = selected ? _theme.AccentBrush : _theme.DockBorder;
+                    b.BorderThickness = new Thickness(1);
+                }
+            }
+
+            foreach (var (cat, key) in new (InkTemplateCategory?, string)[]
+            {
+                (null, "Template.CatAll"),
+                (InkTemplateCategory.Basic, "Template.CatBasic"),
+                (InkTemplateCategory.Geometry, "Template.CatGeometry"),
+                (InkTemplateCategory.ArrowsAndDiagrams, "Template.CatDiagrams"),
+                (InkTemplateCategory.MathAndScience, "Template.CatMath"),
+            })
+            {
+                var captured = cat;
+                var btn = Button(Loc.T(key), null, () =>
+                {
+                    activeCategory = captured;
+                    RebuildGrid();
+                });
+                btn.FontSize = 12;
+                btn.Padding = new Thickness(8, 4, 8, 4);
+                btn.MinHeight = 28;
+                catButtons.Add((captured, btn));
+                catRow.Children.Add(btn);
+            }
+            RebuildGrid();
+
+            var catScroll = new ScrollViewer
+            {
+                Content = catRow,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            };
+
             var snap = new ToggleSwitch
             {
-                Header = "Bắt dính vào lưới", IsOn = _snapTemplates, OnContent = "Bật", OffContent = "Tắt",
+                Header = Loc.T("Template.SnapHeader"),
+                IsOn = _snapTemplates,
+                OnContent = Loc.T("Common.On"),
+                OffContent = Loc.T("Common.Off"),
             };
             var help = new TextBlock
             {
                 Text = _document.Layers.Active.HasValue
-                    ? "Chạm để chèn cỡ mặc định, hoặc kéo để chọn kích thước. Esc để hủy."
-                    : "Bật một lớp mực để đặt hình.",
+                    ? Loc.T("Template.HintBody")
+                    : Loc.T("Template.HintNoLayer"),
                 TextWrapping = TextWrapping.Wrap,
             };
             var panel = new StackPanel { Spacing = 8 };
-            panel.Children.Add(list);
+            panel.Children.Add(catScroll);
+            panel.Children.Add(gridScroll);
             panel.Children.Add(snap);
             panel.Children.Add(help);
-            var dialog = new ContentDialog
-            {
-                XamlRoot = View.XamlRoot,
-                Title = "Thư viện hình mẫu",
-                Content = panel,
-                PrimaryButtonText = "Đặt hình",
-                IsPrimaryButtonEnabled = _document.Layers.Active.HasValue,
-                CloseButtonText = "Đóng",
-                DefaultButton = ContentDialogButton.Primary,
-            };
-            var result = await dialog.ShowAsync();
+            dialog = FeatureDialog(
+                Loc.T("Template.Title"),
+                Loc.T("Sub.Templates"),
+                "\uE80A",
+                Windows.UI.Color.FromArgb(255, 0, 134, 120),
+                panel,
+                primary: Loc.T("Template.PlaceBtn"),
+                close: Loc.T("Common.Close"),
+                defaultButton: ContentDialogButton.Primary,
+                minWidth: 530
+            );
+            dialog.IsPrimaryButtonEnabled = _document.Layers.Active.HasValue;
+            var result = await ShowTrackedDialogAsync(dialog);
             SetTemplateSnap(snap.IsOn);
-            if (result == ContentDialogResult.Primary && list.SelectedIndex >= 0)
-                choice = (InkTemplateKind)list.SelectedIndex;
+            if (result == ContentDialogResult.Primary && selectedKind.HasValue)
+                choice = selectedKind.Value;
         });
         if (choice is { } kind && !_closeAfterOperation)
             BeginTemplate(kind);
@@ -151,6 +355,7 @@ internal sealed partial class Workspace
         else
             File.Delete(TemplateSettingsPath);
         _snapTemplates = enabled;
+        _settings?.Update(s => s with { SnapTemplates = enabled });
     }
 
     private void BeginTemplate(InkTemplateKind kind)
@@ -160,6 +365,8 @@ internal sealed partial class Workspace
         ClearSelection();
         CloseWritingZoom();
         _templateKind = kind;
+        if (_templateHint.Child is TextBlock hintTb)
+            hintTb.Text = Loc.T("Template.HintOverlay");
         _templateCanvas.Visibility = Visibility.Visible;
         UpdateWritingInput();
         Refresh();
@@ -183,9 +390,20 @@ internal sealed partial class Workspace
         double step = _snapTemplates ? InkTemplate.GridStep(_zoom) : 0;
         if (Distance(start, end) * _zoom < 6)
         {
-            var size = kind is InkTemplateKind.Check or InkTemplateKind.Star ? 64 : 112;
+            var size = kind is InkTemplateKind.Check or InkTemplateKind.Star ? 64
+                : kind is InkTemplateKind.Axes2D or InkTemplateKind.Cuboid3D or InkTemplateKind.Cylinder3D ? 160
+                : kind == InkTemplateKind.NumberLine ? 220
+                : 112;
             double width = size / _zoom;
-            double height = kind == InkTemplateKind.Arrow ? 0 : (kind == InkTemplateKind.Frame ? .68 : 1) * width;
+            double height = kind switch
+            {
+                InkTemplateKind.Arrow => 0,
+                InkTemplateKind.Frame => .68 * width,
+                InkTemplateKind.NumberLine => .28 * width,
+                InkTemplateKind.RightTriangle => .8 * width,
+                InkTemplateKind.Cylinder3D => 1.2 * width,
+                _ => width,
+            };
             if (CurrentPageSize is { } page)
             {
                 if (start.X + width > page.Width)
@@ -226,7 +444,7 @@ internal sealed partial class Workspace
     private Color TemplateColor()
     {
         var color = _pens.TryGetValue(_tool, out var pen) && _tool != Tool.Marker ? pen.Color : Palette[0];
-        return _paper == Paper.Oled && color == Palette[0] ? Colors.White : color;
+        return ResolveDisplayColor(color);
     }
 
     private void CommitTemplate(InkTemplateKind kind, Point start, Point end)

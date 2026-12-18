@@ -1,10 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <ServerGarbageCollection>false</ServerGarbageCollection>
-    <Version>0.5.0</Version>
+    <Version>4.1.0</Version>
     <OutputType>WinExe</OutputType><UseWPF>true</UseWPF>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
+  <ItemGroup>
+    <Resource Include="Assets\AppIcon.ico" />
+  </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../FluentInk.InkEngine/FluentInk.InkEngine.csproj" />
     <ProjectReference Include="..\FluentInk.PdfEngine\FluentInk.PdfEngine.csproj" />

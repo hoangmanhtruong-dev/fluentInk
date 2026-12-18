@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.IO;
 using FluentInk.InkEngine;
+using FluentInk.UI.Services;
 using Windows.UI.Xaml;
 using W = System.Windows;
 
@@ -159,10 +160,18 @@ internal sealed partial class Workspace
             FileOptions.DeleteOnClose
         );
 
+    private bool _openPremiumAfterRun;
+
     private void MarkNotebookChanged(int strokes = 1)
     {
+        bool wasDirty = _dirty;
         _dirty = true;
         _notebookDraft.Changed(strokes);
+        if (!wasDirty)
+        {
+            UpdateWindowTitleWithDirty();
+            UpdateSessionBar();
+        }
     }
 
     private Task WriteNotebookDraft(bool force = false)
@@ -170,11 +179,36 @@ internal sealed partial class Workspace
         var ink = _notebook?.Ink ?? _document;
         var view = _notebook?.View ?? State();
         var layers = ink.Layers.Capture();
+        if (_notebook != null)
+        {
+            var pages = _notebook.Pages.Select(p =>
+            {
+                var snap = (InkDocument.StrokeSnapshot)p.Ink.CaptureStrokes();
+                return new NotebookPageData(
+                    snap,
+                    snap.GetLayerIndices(),
+                    p.Objects.Count > 0 ? p.Objects.ToArray() : null,
+                    p.Paper?.ToString()
+                );
+            }).ToArray();
+            bool multi = pages.Length > 1 || pages[0].Objects != null || _notebook.PageFormat is FluentInk.Core.PageFormat.Letter or FluentInk.Core.PageFormat.Slide16x9 || (_boardColor != FluentInk.Core.BoardColor.White && _paper != Paper.Oled);
+            return _notebookDraft.Write(
+                _folder,
+                (path, previous) =>
+                    FinkFile.SaveSnapshotAsync(path, view, pages[0].Strokes, previous, layers,
+                        pages[0].LayerIndices, _notebookProtection, pages[0].Objects, _notebook.Assets, multi ? pages : null),
+                force
+            );
+        }
+        var currentPages = CaptureNotebookPages();
+        var assets = CaptureActiveAssets();
+        bool useV4 = currentPages.Length > 1 || currentPages[0].Objects != null || _pageFormat is FluentInk.Core.PageFormat.Letter or FluentInk.Core.PageFormat.Slide16x9 || (_boardColor != FluentInk.Core.BoardColor.White && _paper != Paper.Oled) || _audioTrack != null;
+        var audioBytes = GetEmbeddableAudioBytes(_audioTrack);
         return _notebookDraft.Write(
             _folder,
             (path, previous) =>
-                FinkFile.SaveSnapshotAsync(path, view, ink.CaptureStrokes(), previous, layers,
-                    protection: _notebookProtection),
+                FinkFile.SaveSnapshotAsync(path, view, currentPages[0].Strokes, previous, layers,
+                    currentPages[0].LayerIndices, _notebookProtection, currentPages[0].Objects, assets, useV4 ? currentPages : null, _audioTrack, audioBytes),
             force
         );
     }
@@ -245,9 +279,13 @@ internal sealed partial class Workspace
             {
                 if (!File.Exists(path + ".clean"))
                 {
-                    var answer = await ShowNotice(Notice("Khôi phục bản nháp",
-                        $"FluentInk tìm thấy bản nháp {label} từ phiên trước. Bạn có thể mở lại lần tự lưu gần nhất hoặc giữ bản nháp để xử lý sau.",
-                        NoticeTone.Warning, "Để sau", "Khôi phục", "Xóa bản nháp"));
+                    var answer = await ShowNotice(Notice(
+                        Loc.T("Draft.RecoverTitle"),
+                        Loc.F("Draft.RecoverBody", label),
+                        NoticeTone.Warning,
+                        Loc.T("Common.Later"),
+                        Loc.T("Draft.RecoverBtn"),
+                        Loc.T("Draft.DeleteBtn")));
                     if (answer == Windows.UI.Xaml.Controls.ContentDialogResult.None)
                         return;
                     if (answer == Windows.UI.Xaml.Controls.ContentDialogResult.Secondary)
@@ -271,6 +309,22 @@ internal sealed partial class Workspace
                     {
                         return;
                     }
+                    catch (PdfPageLimitException limitEx)
+                    {
+                        var choice = await ShowNotice(Notice(
+                            Loc.T("Dialog.PdfLimitTitle"),
+                            Loc.F("Dialog.PdfLimitDraftBody", limitEx.PageCount, limitEx.Limit),
+                            NoticeTone.Premium,
+                            Loc.T("Common.Later"),
+                            Loc.T("Dialog.UpgradePremium"),
+                            Loc.T("Dialog.DiscardDraft"),
+                            subtitle: Loc.T("Sub.Premium")));
+                        if (choice == Windows.UI.Xaml.Controls.ContentDialogResult.Secondary)
+                            DraftCheckpoint.DeleteFiles(path);
+                        else if (choice == Windows.UI.Xaml.Controls.ContentDialogResult.Primary)
+                            _openPremiumAfterRun = true;
+                        return;
+                    }
                     catch (Exception ex)
                         when (ex
                                 is IOException
@@ -287,15 +341,16 @@ internal sealed partial class Workspace
                     draft.Adopt(path, lease, previous);
                     lease = null;
                     if (previous)
-                        await ShowNotice(Notice("Đã khôi phục bản tự lưu trước",
-                            $"FluentInk đã mở bản tự lưu trước của {label} vì bản gần nhất không đọc được.",
+                        await ShowNotice(Notice(
+                            Loc.T("Draft.PrevRecoveredTitle"),
+                            Loc.F("Draft.PrevRecoveredBody", label),
                             NoticeTone.Warning));
                     return;
                 }
                 if (failure != null)
                     await ShowError(
                         new IOException(
-                            $"Không đọc được checkpoint của {label}. Các tệp nháp vẫn được giữ. {failure.Message}",
+                            Loc.F("Draft.CorruptError", label, failure.Message),
                             failure
                         )
                     );

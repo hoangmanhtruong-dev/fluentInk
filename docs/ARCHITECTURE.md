@@ -191,6 +191,16 @@ Kiểm thử đã đặt hai khung ở hai vùng tọa độ, đổi tên, đổ
 
 Kiểm thử trên canvas và PDF mẫu 100 trang xác nhận cửa sổ phủ toàn bộ màn hình, laser xuất hiện màu đỏ, vùng sáng trong spotlight giữ nguyên màu, nét mờ dần và được thu hồi sau ba giây. Kiểm tra thêm khôi phục cửa sổ thường hoặc phóng to, chuyển trang PDF khi trình chiếu và nội dung mực gốc sau khi thoát. Kiểm thử dùng thông điệp bàn phím Windows và dữ liệu nét mô phỏng trong cửa sổ ứng dụng.
 
+## Bản v3.0
+
+- **Định dạng `.fink` v1.4 và dự án PDF v3.** Sổ hỗ trợ nhiều trang theo khổ **Vô tận**, **A4**, **Letter** hoặc **Slide 16:9** (`PageFormat`), lưu thêm mảng `Pages` (`pages/0001.ink`, `pages/0002.ink`, …) cùng đối tượng `CanvasObject` (hộp văn bản, ảnh) và ảnh nhúng tại `assets/images/`. Sổ đơn trang không dùng tính năng v3 tiếp tục ghi bằng v1.1–1.3 để giữ tương thích ngược. Dự án PDF v3 lưu thêm góc xoay trang (`Rotation`) và `CanvasObject`.
+- **Giao diện thống nhất, chủ đề & đa ngôn ngữ.** Toàn bộ hộp thoại (`Thư viện`, `Lịch sử phiên bản`, `Cài đặt`, `Quản lý khóa`) dùng XAML Island `ContentDialog` đồng bộ theo chủ đề **Theo hệ thống / Sáng / Tối / OLED**, hỗ trợ chuyển đổi trực tiếp **Tiếng Việt / English** (`Loc`). Thanh bút hỗ trợ bảng màu tùy chỉnh (`ColorPicker` + Hex), thanh trượt độ dày nét liên tục (1–12 DIP) và tối đa 8 bộ bút nhanh.
+- **Công cụ chỉnh sửa & đối tượng mới.** Lasso hỗ trợ tay nắm phóng to/thu nhỏ, xoay, đổi độ dày nét, chuyển nét sang lớp khác và clipboard vector (`Ctrl+C/X/V/D`). Menu **Chèn** hỗ trợ ảnh PNG/JPEG và hộp văn bản Unicode (xuất được sang cả PNG và PDF qua `WindowsFontResolver`).
+- **Lớp mực & trang PDF nâng cao.** Lớp mực hỗ trợ khóa/mở khóa (bỏ qua khi tẩy/lasso), đổi thứ tự, gộp xuống và xóa lớp. Thanh điều hướng PDF hỗ trợ xoay trang 90° (xoay đồng bộ cả nét mực và đối tượng) và di chuyển/xóa trang A4 chèn.
+- **Bảo mật, đồ họa & OCR thông minh.** `FinkProtection` mở rộng hỗ trợ mật khẩu/passphrase 8–64 ký tự trên cùng chuẩn AES-GCM `FINKPIN1`, cho phép đổi khóa và xuất bản sao không khóa; tự động dọn tệp tạm PDF mồ côi khi khởi động. `TileRenderer` phát hiện và khôi phục GPU Device Lost (`DXGI_ERROR_DEVICE_REMOVED` / `D2DERR_RECREATE_TARGET`), tránh đảo nhầm màu tối tùy chỉnh trên nền OLED. Mô hình VietOCR tải trực tiếp trong app kèm kiểm tra SHA-256 và tự giải phóng RAM sau 120 giây không dùng.
+- **Tích hợp Windows & ngăn xếp Undo.** Hỗ trợ mở tệp `.fink`/`.pdf` trực tiếp từ dòng lệnh / Explorer (`AppxManifest` đăng ký đuôi `.fink`) và giới hạn lịch sử Undo tối đa 200 bước trên mỗi trang.
+- **Gói giảng dạy v3.1 (Teaching Pack).** `Ctrl+V` dán trực tiếp ảnh chụp màn hình (`GetImage()`) và văn bản từ Windows Clipboard; dải 5 màu nhanh ngay trên thanh công cụ, nút xóa sạch trang (1 bước Undo) cùng phím tắt đơn (`1–5`, `B`, `H`, `E`, `L`, `R`, `P` tự khóa khi đang nhập liệu); tách độc lập `BoardColor` (`White`, `Cream`, `ChalkGreen`, `OledBlack`) khỏi kiểu kẻ giấy với nét phấn tự động; xuất sổ nhiều trang thành PDF (giữ nền bảng hoặc nền trắng để in); thước thẳng hiển thị số độ theo góc thẳng đứng và bắt dính các góc chuẩn (`0°/30°/45°/60°/90°`); thước đo góc/compa ảo (`ProtractorGuide`, phím `P`) vẽ cung/tròn hiển thị góc quét; cùng 6 hình mẫu toán học mới (`Axes2D`, `NumberLine`, `RightTriangle`, `Circle`, `Cuboid3D`, `Cylinder3D`).
+
 ## Đo nghiệm thu trên thiết bị
 
 | Mục tiêu | Cách đo lặp lại |

@@ -18,7 +18,14 @@ public sealed class FinkProtection : IDisposable
 
     public static bool IsValidPin(string pin) => pin.Length is >= 8 and <= 32 && pin.All(char.IsAsciiDigit);
 
+    public static bool IsValidSecret(string secret) =>
+        secret.Length is >= 8 and <= 64
+        && !string.IsNullOrWhiteSpace(secret)
+        && !secret.Any(char.IsControl);
+
     public static FinkProtection Create(string pin) => Derive(pin, RandomNumberGenerator.GetBytes(16));
+
+    public static FinkProtection CreateWithSecret(string secret) => Derive(secret, RandomNumberGenerator.GetBytes(16));
 
     internal static FinkProtection Ephemeral() =>
         new(RandomNumberGenerator.GetBytes(16), RandomNumberGenerator.GetBytes(32));
@@ -50,8 +57,8 @@ public sealed class FinkProtection : IDisposable
 
     private static FinkProtection Derive(string pin, byte[] salt)
     {
-        if (!IsValidPin(pin))
-            throw new ArgumentException("PIN cần có từ 8 đến 32 chữ số.", nameof(pin));
+        if (!IsValidSecret(pin))
+            throw new ArgumentException("PIN hoặc mật khẩu cần có từ 8 đến 64 ký tự hợp lệ.", nameof(pin));
         return new(salt, Rfc2898DeriveBytes.Pbkdf2(pin, salt, 600_000, HashAlgorithmName.SHA256, 32));
     }
 

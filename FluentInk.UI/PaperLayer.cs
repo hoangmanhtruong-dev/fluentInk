@@ -17,6 +17,7 @@ internal enum Paper
     SchoolRuled,
     HandwritingPractice,
     GradingBook,
+    MusicStaff,
 }
 
 internal sealed class PaperLayer : IDisposable
@@ -80,7 +81,7 @@ internal sealed class PaperLayer : IDisposable
     }
 
     private static bool IsSchoolPaper(Paper paper) =>
-        paper is Paper.SchoolGrid or Paper.SchoolRuled or Paper.HandwritingPractice or Paper.GradingBook;
+        paper is Paper.SchoolGrid or Paper.SchoolRuled or Paper.HandwritingPractice or Paper.GradingBook or Paper.MusicStaff;
 
     private void SchoolPattern(Paper paper)
     {
@@ -110,6 +111,11 @@ internal sealed class PaperLayer : IDisposable
                 foreach (int x in new[] { 0, 16, 80, 104 })
                     Line(new(x, 0), new(1, Repeat), 0);
                 break;
+            case Paper.MusicStaff:
+                // 5-line musical staff (10px line spacing, generous clearance between staves)
+                for (int i = 0; i < 5; i++)
+                    Line(new(0, 28 + i * 10), new(Repeat, 1), 0);
+                break;
         }
     }
 
@@ -130,7 +136,7 @@ internal sealed class PaperLayer : IDisposable
         _geometry.Add(geometry);
     }
 
-    public void Update(Paper paper, double zoom, double x, double y, double width, double height)
+    public void Update(Paper paper, double zoom, double x, double y, double width, double height, bool darkBoard = false)
     {
         if (_current != paper)
             Pattern(paper);
@@ -147,8 +153,12 @@ internal sealed class PaperLayer : IDisposable
             oy = (float)(((y % size) + size) % size - size);
         int cols = (int)Math.Ceiling((width - ox) / size),
             rows = (int)Math.Ceiling((height - oy) / size);
-        _major.Color = Color.FromArgb(95, 109, 132, 144);
-        _minor.Color = Color.FromArgb(school ? (byte)54 : (byte)(95 * (scale - 1)), 109, 132, 144);
+        _major.Color = darkBoard
+            ? Color.FromArgb(72, 224, 240, 232)
+            : Color.FromArgb(95, 109, 132, 144);
+        _minor.Color = darkBoard
+            ? Color.FromArgb(school ? (byte)36 : (byte)(64 * (scale - 1)), 224, 240, 232)
+            : Color.FromArgb(school ? (byte)54 : (byte)(95 * (scale - 1)), 109, 132, 144);
         int count = rows * cols;
         while (_copies.Count < count)
         {

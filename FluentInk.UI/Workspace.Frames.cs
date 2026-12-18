@@ -1,6 +1,7 @@
 using System.IO;
 using FluentInk.InkEngine;
 using FluentInk.PdfEngine;
+using FluentInk.UI.Services;
 using Microsoft.Win32;
 using RBush;
 using Windows.Foundation;
@@ -142,15 +143,17 @@ internal sealed partial class Workspace
                 MaxLength = CanvasFrame.NameLimit,
                 PlaceholderText = "Tên khung",
             };
-            var dialog = new ContentDialog
-            {
-                XamlRoot = View.XamlRoot,
-                Title = "Đổi tên khung",
-                Content = name,
-                PrimaryButtonText = "Lưu",
-                CloseButtonText = "Hủy",
-                DefaultButton = ContentDialogButton.Primary,
-            };
+            var dialog = FeatureDialog(
+                "Đổi tên khung",
+                Loc.T("Sub.Frame"),
+                "\uE7FB",
+                Color.FromArgb(255, 0, 134, 120),
+                name,
+                primary: Loc.T("Common.Save"),
+                close: Loc.T("Common.Cancel"),
+                defaultButton: ContentDialogButton.Primary,
+                minWidth: 340
+            );
             if (await dialog.ShowAsync() != ContentDialogResult.Primary)
                 return;
             var renamed = frame with { Name = name.Text.Trim() };
@@ -237,7 +240,7 @@ internal sealed partial class Workspace
     {
         double w = _field.ActualWidth,
             h = _field.ActualHeight;
-        double left = !Presenting && _framePanelOpen && w >= 660 ? 258 : 0;
+        double left = !Presenting && HasFrameCanvas && _framePanelOpen && w >= 660 ? 258 : 0;
         double top = Presenting ? 34 : 68;
         return (left, top, Math.Max(1, w - left), Math.Max(1, h - top - (Presenting ? 84 : 54)));
     }
@@ -327,6 +330,8 @@ internal sealed partial class Workspace
             || (selectedOnly && _selectedFrame < 0)
         )
             return;
+        if (!RequirePremium(Loc.T("Premium.FeatExportFrames")))
+            return;
         var dialog = new SaveFileDialog
         {
             Filter = PdfFilter,
@@ -341,13 +346,16 @@ internal sealed partial class Workspace
         {
             IEnumerable<CanvasFrame> frames = selectedOnly ? [_frames[_selectedFrame]] : _frames;
             var pages = FrameExportPages(frames);
-            bool dark = _paper == Paper.Oled;
+            bool dark = IsDarkBoard;
             await Task.Run(() => PdfExport.SaveCanvas(dialog.FileName, pages, dark));
         });
     }
 
-    private PdfExport.CanvasPage[] FrameExportPages(IEnumerable<CanvasFrame> frames) =>
-        frames
+    private PdfExport.CanvasPage[] FrameExportPages(IEnumerable<CanvasFrame> frames)
+    {
+        var assets = CaptureActiveAssets();
+        var objects = CurrentObjects.Where(o => _document.Layers.IsVisible(o.Layer)).ToArray();
+        return frames
             .Select(frame => new PdfExport.CanvasPage(
                 frame.Name,
                 frame.Bounds,
@@ -363,9 +371,13 @@ internal sealed partial class Workspace
                         )
                     )
                     .Select(item => item.Value)
-                    .ToArray()
+                    .ToArray(),
+                objects.Where(o => o.Bounds.Left < frame.Bounds.Right && o.Bounds.Right > frame.Bounds.Left
+                    && o.Bounds.Top < frame.Bounds.Bottom && o.Bounds.Bottom > frame.Bounds.Top).ToArray(),
+                assets
             ))
             .ToArray();
+    }
 
     private void MovePresentationFrame(int delta)
     {

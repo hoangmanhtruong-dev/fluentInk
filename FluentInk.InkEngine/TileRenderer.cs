@@ -54,14 +54,26 @@ public sealed class InkTile : IDisposable
     }
 }
 
+public sealed class GraphicsDeviceLostException(string message, Exception innerException)
+    : Exception(message, innerException);
+
 public sealed class TileRenderer : IDisposable
 {
     public const int Pixels = 256;
-    private readonly Device _d3d;
-    private readonly D2D.Device _device;
+    private Device _d3d = null!;
+    private D2D.Device _device = null!;
     private readonly IInkRenderer _ink;
+    private readonly object _renderGate = new();
+    public bool IsDeviceLost { get; private set; }
 
     public TileRenderer()
+    {
+        CreateDevice();
+        var type = Type.GetTypeFromCLSID(new Guid("4044e60c-7b01-4671-a97c-04e0210a07a5"), true)!;
+        _ink = (IInkRenderer)Activator.CreateInstance(type)!;
+    }
+
+    private void CreateDevice()
     {
         try
         {
@@ -73,9 +85,21 @@ public sealed class TileRenderer : IDisposable
         }
         using var dxgi = _d3d.QueryInterface<SharpDX.DXGI.Device>();
         _device = new D2D.Device(dxgi);
-        var type = Type.GetTypeFromCLSID(new Guid("4044e60c-7b01-4671-a97c-04e0210a07a5"), true)!;
-        _ink = (IInkRenderer)Activator.CreateInstance(type)!;
+        IsDeviceLost = false;
     }
+
+    public void ResetDevice()
+    {
+        lock (_renderGate)
+        {
+            _device.Dispose();
+            _d3d.Dispose();
+            CreateDevice();
+        }
+    }
+
+    private static bool IsDeviceLostResult(int hr) =>
+        unchecked((uint)hr) is 0x887A0005u or 0x887A0007u or 0x8899000Cu;
 
     private static InkStroke MarkerGeometry(InkStroke stroke)
     {
@@ -114,31 +138,42 @@ public sealed class TileRenderer : IDisposable
         bool dark
     )
     {
-        var surface = tile.Surface;
-        var iid = typeof(D2D.DeviceContext).GUID;
-        surface.BeginDraw(
-            new RawRectangle(0, 0, Pixels, Pixels),
-            iid,
-            out var pointer,
-            out var offset
-        );
-        try
+        lock (_renderGate)
         {
-            using var context = new D2D.DeviceContext(pointer);
-            context.DotsPerInch = new SharpDX.Size2F(96, 96);
-            context.Clear(new RawColor4(0, 0, 0, 0));
-            context.Transform = new RawMatrix3x2
+            var surface = tile.Surface;
+            var iid = typeof(D2D.DeviceContext).GUID;
+            try
             {
-                M11 = density,
-                M22 = density,
-                M31 = (float)(offset.X - x * density),
-                M32 = (float)(offset.Y - y * density),
-            };
-            DrawInk(context, strokes, dark);
-        }
-        finally
-        {
-            surface.EndDraw();
+                surface.BeginDraw(
+                    new RawRectangle(0, 0, Pixels, Pixels),
+                    iid,
+                    out var pointer,
+                    out var offset
+                );
+                try
+                {
+                    using var context = new D2D.DeviceContext(pointer);
+                    context.DotsPerInch = new SharpDX.Size2F(96, 96);
+                    context.Clear(new RawColor4(0, 0, 0, 0));
+                    context.Transform = new RawMatrix3x2
+                    {
+                        M11 = density,
+                        M22 = density,
+                        M31 = (float)(offset.X - x * density),
+                        M32 = (float)(offset.Y - y * density),
+                    };
+                    DrawInk(context, strokes, dark, dark ? .80f : .60f);
+                }
+                finally
+                {
+                    surface.EndDraw();
+                }
+            }
+            catch (Exception ex) when (IsDeviceLostResult(ex.HResult))
+            {
+                IsDeviceLost = true;
+                throw new GraphicsDeviceLostException("Direct2D/D3D11 device lost.", ex);
+            }
         }
     }
 
@@ -150,6 +185,31 @@ public sealed class TileRenderer : IDisposable
         bool dark,
         InkBitmap? pdf = null,
         Size? pdfSize = null
+    )
+    {
+        lock (_renderGate)
+        {
+            try
+            {
+                return RenderBitmapCore(region, scale, strokes, transparent, dark, pdf, pdfSize);
+            }
+            catch (Exception ex) when (IsDeviceLostResult(ex.HResult))
+            {
+                IsDeviceLost = true;
+                ResetDevice();
+                return RenderBitmapCore(region, scale, strokes, transparent, dark, pdf, pdfSize);
+            }
+        }
+    }
+
+    private InkBitmap RenderBitmapCore(
+        Rect region,
+        double scale,
+        IEnumerable<InkStroke> strokes,
+        bool transparent,
+        bool dark,
+        InkBitmap? pdf,
+        Size? pdfSize
     )
     {
         int width = checked((int)Math.Ceiling(region.Width * scale));
@@ -207,7 +267,7 @@ public sealed class TileRenderer : IDisposable
                     null
                 );
             }
-            DrawInk(context, strokes, dark);
+            DrawInk(context, strokes, dark, .60f);
         }
         finally
         {
@@ -241,7 +301,31 @@ public sealed class TileRenderer : IDisposable
         }
     }
 
-    private void DrawInk(D2D.DeviceContext context, IEnumerable<InkStroke> strokes, bool dark)
+    public static bool ShouldAutoInvertForPaper(Windows.UI.Color c, bool dark, out Windows.UI.Color mapped)
+    {
+        bool isDefaultDark = c.R <= 35 && c.G <= 48 && c.B <= 52
+            && Math.Abs(c.R - c.G) <= 20 && Math.Abs(c.G - c.B) <= 20;
+        bool isPureWhite = c.R == 255 && c.G == 255 && c.B == 255;
+        if (dark && isDefaultDark)
+        {
+            mapped = Windows.UI.Colors.White;
+            return true;
+        }
+        if (!dark && isPureWhite)
+        {
+            mapped = Windows.UI.Color.FromArgb(255, 30, 43, 48);
+            return true;
+        }
+        mapped = c;
+        return false;
+    }
+
+    private void DrawInk(
+        D2D.DeviceContext context,
+        IEnumerable<InkStroke> strokes,
+        bool dark,
+        float markerOpacity = .60f
+    )
     {
         var pointer = context.NativePointer;
         var groups = strokes.ToLookup(s => s.DrawingAttributes.DrawAsHighlighter);
@@ -256,7 +340,7 @@ public sealed class TileRenderer : IDisposable
                     float.MaxValue
                 ),
                 MaskTransform = new RawMatrix3x2 { M11 = 1, M22 = 1 },
-                Opacity = .60f,
+                Opacity = markerOpacity,
             };
             context.PushLayer(ref layer, null);
             try
@@ -274,17 +358,11 @@ public sealed class TileRenderer : IDisposable
                 .Select(stroke =>
                 {
                     var attrs = stroke.DrawingAttributes;
-                    var c = attrs.Color;
-                    if (
-                        !(dark && c.R < 65 && c.G < 65 && c.B < 65)
-                        && !(!dark && c.R == 255 && c.G == 255 && c.B == 255)
-                    )
+                    if (!ShouldAutoInvertForPaper(attrs.Color, dark, out var mapped))
                         return stroke;
                     var copy = stroke.Clone();
                     attrs = copy.DrawingAttributes;
-                    attrs.Color = dark
-                        ? Windows.UI.Colors.White
-                        : Windows.UI.Color.FromArgb(255, 30, 43, 48);
+                    attrs.Color = mapped;
                     copy.DrawingAttributes = attrs;
                     return copy;
                 })
@@ -294,8 +372,13 @@ public sealed class TileRenderer : IDisposable
 
     public void Dispose()
     {
-        Marshal.ReleaseComObject(_ink);
-        _device.Dispose();
-        _d3d.Dispose();
+        lock (_renderGate)
+        {
+            _d3d.ImmediateContext?.ClearState();
+            _d3d.ImmediateContext?.Flush();
+            Marshal.ReleaseComObject(_ink);
+            _device.Dispose();
+            _d3d.Dispose();
+        }
     }
 }

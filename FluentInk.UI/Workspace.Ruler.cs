@@ -25,6 +25,9 @@ internal sealed partial class Workspace
     private readonly Dictionary<uint, Point> _rulerContacts = [];
     private readonly List<InkPoint> _rulerInkPoints = [];
     private Button? _rulerButton;
+    private Border? _rulerAngleBadge;
+    private TextBlock? _rulerAngleText;
+    private RotateTransform? _rulerBadgeInverse;
     private Line? _rulerPreview;
     private InkDrawingAttributes? _rulerAttributes;
     private uint? _rulerInkPointer;
@@ -57,9 +60,7 @@ internal sealed partial class Workspace
         if (!CanEdit)
             return;
         _rulerEnabled = !_rulerEnabled;
-        _rulerButton!.Background = Brush(
-            _rulerEnabled ? Color.FromArgb(255, 178, 220, 209) : Colors.Transparent
-        );
+        RefreshRightSidebarVisuals();
         if (_rulerEnabled && !_pens.ContainsKey(_tool))
             Select(Tool.Pen);
         UpdateRuler();
@@ -110,7 +111,16 @@ internal sealed partial class Workspace
         Canvas.SetTop(_rulerSurface, _ruler.Center.Y - RulerInputHeight / 2);
         _rulerRotation.CenterX = _ruler.HalfLength;
         _rulerRotation.CenterY = RulerInputHeight / 2;
-        _rulerRotation.Angle = _ruler.Angle * 180 / Math.PI;
+        double angleDeg = _ruler.Angle * 180 / Math.PI;
+        _rulerRotation.Angle = angleDeg;
+        if (_rulerAngleBadge != null && _rulerAngleText != null && _rulerBadgeInverse != null)
+        {
+            double displayDeg = Math.Abs(Math.Round(Math.IEEERemainder(angleDeg, 180)));
+            _rulerAngleText.Text = $"{displayDeg:0}°";
+            _rulerBadgeInverse.Angle = -angleDeg;
+            Canvas.SetLeft(_rulerAngleBadge, _ruler.HalfLength - 22);
+            Canvas.SetTop(_rulerAngleBadge, RulerInputHeight / 2 - 11);
+        }
     }
 
     private void BuildRulerFace(double width)
@@ -172,6 +182,27 @@ internal sealed partial class Workspace
             Canvas.SetTop(handle, RulerInputHeight / 2 - 5);
             _rulerSurface.Children.Add(handle);
         }
+        _rulerAngleText = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = Windows.UI.Text.FontWeights.SemiBold,
+            Foreground = Brush(RulerAccent),
+            HorizontalAlignment = HorizontalAlignment.Center,
+        };
+        _rulerBadgeInverse = new RotateTransform { CenterX = 22, CenterY = 11 };
+        _rulerAngleBadge = new Border
+        {
+            Width = 44,
+            Height = 22,
+            CornerRadius = new CornerRadius(11),
+            Background = Brush(Color.FromArgb(235, 248, 252, 250)),
+            BorderBrush = Brush(RulerAccent),
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false,
+            RenderTransform = _rulerBadgeInverse,
+            Child = _rulerAngleText,
+        };
+        _rulerSurface.Children.Add(_rulerAngleBadge);
     }
 
     private static Vector2 Vector(Point point) => new((float)point.X, (float)point.Y);
@@ -260,7 +291,10 @@ internal sealed partial class Workspace
         if (from.LengthSquared() < 9 || to.LengthSquared() < 9)
             return;
         double turn = Math.Atan2(from.X * to.Y - from.Y * to.X, Vector2.Dot(from, to));
-        _ruler = _ruler with { Angle = Math.IEEERemainder(_ruler.Angle + turn, Math.Tau) };
+        double next = Math.IEEERemainder(_ruler.Angle + turn, Math.Tau);
+        if (GetKeyState(0x10) >= 0)
+            next = ProtractorGuide.SnapStandardAngle(next, 2.2);
+        _ruler = _ruler with { Angle = next };
     }
 
     private void RulerWheel(object sender, PointerRoutedEventArgs e)

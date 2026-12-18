@@ -1,4 +1,6 @@
+using FluentInk.Core;
 using FluentInk.InkEngine;
+using FluentInk.UI.Services;
 using Windows.Devices.Input;
 using Windows.Foundation;
 using Windows.UI;
@@ -17,6 +19,7 @@ internal sealed partial class Workspace : IDisposable
     {
         Pen,
         Fountain,
+        Pencil,
         Marker,
         Eraser,
         SegmentEraser,
@@ -32,11 +35,17 @@ internal sealed partial class Workspace : IDisposable
     private readonly Grid _field = new() { Background = Brush(Colors.Transparent) };
     private readonly TileLayer _tiles;
     private readonly InkSynchronizer _dryer;
-    private readonly Button _undo = new() { Content = "↶  Hoàn tác", IsEnabled = false };
+    private readonly Button _undo = new() { Content = "↶", IsEnabled = false };
     private readonly Dictionary<Tool, Button> _tools = [];
     private readonly Dictionary<uint, Point> _navigation = [];
+    private readonly ThemePalette _theme = new();
+    private readonly InkClipboard _clipboard = new();
+    private readonly CanvasAssetStore _assets = new();
+    private readonly string? _startupFile;
+    private AppSettings? _settings;
     private Tool _tool;
     private uint? _eraser;
+    private uint? _rightErasePointer;
     private uint? _inkPanPointer;
     private Point _inkPanPoint;
     private Point _last;
@@ -51,21 +60,37 @@ internal sealed partial class Workspace : IDisposable
 
     private static SolidColorBrush Brush(Color color) => new(color);
 
-    public Workspace(System.Windows.Window window)
+    public Workspace(System.Windows.Window window, string? startupFile = null)
     {
         _window = window;
+        _startupFile = startupFile;
+        _settings = new AppSettings(_folder);
+        Loc.Configure(_settings.Data.Language);
+        _snapTemplates = _settings.Data.SnapTemplates;
+        _boardColor = GetConfiguredDefaultBoard();
+        _paper = GetConfiguredDefaultPaper();
+        _pageFormat = GetConfiguredDefaultPageFormat();
+        _a4 = _pageFormat == PageFormat.A4;
+        if (_paper == Paper.Oled)
+            _boardColor = BoardColor.OledBlack;
+        _theme.Update(_settings.Data.Theme, IsDarkBoard);
+
+        _notebookPages.Add(new NotebookPage(_document));
         _tiles = new TileLayer(_document);
         _field.Children.Add(_paperLayer.View);
         _field.Children.Add(_pdfLayer);
         _field.Children.Add(_tiles.View);
+        InitializeObjects();
+        _field.Children.Add(_wetPreviewLayer);
         var wetLayer = new Canvas();
         wetLayer.Children.Add(_ink);
         _field.Children.Add(wetLayer);
         InitializeRuler();
+        InitializeProtractor();
         InitializeTemplates();
         View.Children.Add(_field);
         var presenter = _ink.InkPresenter;
-        presenter.InputDeviceTypes = CoreInputDeviceTypes.Pen | CoreInputDeviceTypes.Mouse;
+        ApplyInputSettings();
         presenter.InputProcessingConfiguration.RightDragAction =
             InkInputRightDragAction.LeaveUnprocessed;
         var unprocessed = presenter.UnprocessedInput;
@@ -76,6 +101,14 @@ internal sealed partial class Workspace : IDisposable
                 return;
             if (_wet || !point.Properties.IsRightButtonPressed)
                 return;
+            if (_settings?.Data.RightDragErase == true && CanEdit)
+            {
+                _rightErasePointer = point.PointerId;
+                _last = World(InkLocalToScreen(point.Position));
+                EraseAt(_last);
+                ScheduleFrame();
+                return;
+            }
             _inkPanPointer = point.PointerId;
             _inkPanPoint = point.Position;
         };
@@ -84,6 +117,12 @@ internal sealed partial class Workspace : IDisposable
             var point = e.CurrentPoint;
             if (MovePenErase(point, InkLocalToScreen(point.Position)))
                 return;
+            if (_rightErasePointer == point.PointerId)
+            {
+                EraseAt(World(InkLocalToScreen(point.Position)));
+                ScheduleFrame();
+                return;
+            }
             if (_wet || point.PointerId != _inkPanPointer)
                 return;
             _x += (point.Position.X - _inkPanPoint.X) * _zoom;
@@ -94,11 +133,22 @@ internal sealed partial class Workspace : IDisposable
         unprocessed.PointerReleased += (_, e) =>
         {
             var point = e.CurrentPoint;
+            if (_rightErasePointer == point.PointerId)
+            {
+                EraseAt(World(InkLocalToScreen(point.Position)));
+                EndRightDragErase();
+                return;
+            }
             if (!EndPenErase(point.PointerId, InkLocalToScreen(point.Position)))
                 EndInkPan(point.PointerId);
         };
         unprocessed.PointerLost += (_, e) =>
         {
+            if (_rightErasePointer == e.CurrentPoint.PointerId)
+            {
+                EndRightDragErase();
+                return;
+            }
             if (!EndPenErase(e.CurrentPoint.PointerId))
                 EndInkPan(e.CurrentPoint.PointerId);
         };
@@ -107,7 +157,9 @@ internal sealed partial class Workspace : IDisposable
         presenter.StrokesCollected += (_, _) => Dry();
         BuildControls();
         InitializeCommands();
+        BindTimeline(_document);
         Select(Tool.Pen);
+        ApplyChromeTheme();
         _field.SizeChanged += (_, _) =>
         {
             if (_fitPresentationOnResize)
@@ -118,8 +170,10 @@ internal sealed partial class Workspace : IDisposable
                 else if (ActivePresentationFrame is { } frame)
                     FitCanvasFrame(frame);
             }
+            UpdateAiChatLayout(_field.ActualWidth);
             Refresh();
         };
+        _field.DoubleTapped += DoubleTappedZoom;
         _field.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(Pressed), true);
         _field.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(Moved), true);
         _field.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(Released), true);
@@ -151,6 +205,7 @@ internal sealed partial class Workspace : IDisposable
             _inkTimer.Stop();
             UpdateWritingInput();
             Refresh();
+            ClearWetPreview();
         }
         finally
         {
@@ -162,10 +217,62 @@ internal sealed partial class Workspace : IDisposable
     {
         if (!_strokeUsesPressure || _snap != null || batch.Count != 1
             || !TryPenGesture(batch[0], _origin, _zoom))
-            _document.Add(batch.Select(ToWorld).ToArray());
+        {
+            if (_snap is { Length: > 1 } && batch.Count == 1)
+            {
+                var raw = ToWorldRaw(batch[0]);
+                var snapped = ToWorld(batch[0]);
+                var added = _document.AddWithItems([raw]);
+                if (added.Length > 0)
+                    _document.Replace(added, _ => snapped);
+            }
+            else
+            {
+                _document.Add(batch.Select(ToWorld).ToArray());
+            }
+        }
     }
 
     private Point World(Point p) => new((p.X - _x) / _zoom, (p.Y - _y) / _zoom);
+
+    private void ApplyInputSettings()
+    {
+        var devices = CoreInputDeviceTypes.Pen | CoreInputDeviceTypes.Mouse;
+        if (_settings?.Data.TouchWriteEnabled == true)
+            devices |= CoreInputDeviceTypes.Touch;
+        _ink.InkPresenter.InputDeviceTypes = devices;
+        if (_zoomInk != null)
+            _zoomInk.InkPresenter.InputDeviceTypes = devices;
+    }
+
+    private void EndRightDragErase()
+    {
+        _rightErasePointer = null;
+        _document.FinishErase();
+        ScheduleFrame();
+        UpdateHistoryButtons();
+    }
+
+    private void DoubleTappedZoom(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (!CanEdit || _wet || _zoomWriting || _templateKind != null
+            || _selected.Count > 0 || _selectedObjectId != null
+            || IsEyedropperActive || IsVerticalSpaceToolActive)
+            return;
+        if (_pens.ContainsKey(_tool) && e.PointerDeviceType != PointerDeviceType.Touch)
+            return;
+        var pos = e.GetPosition(_field);
+        if (Math.Abs(_zoom - 1.0) < 0.15)
+            Zoom(pos, 2.0 / _zoom);
+        else if (InPdf)
+            FitPdf();
+        else if (PageFormatSizes.SizeOf(_pageFormat) != null)
+            FitCurrentNotebookPage();
+        else
+            Zoom(pos, 1.0 / _zoom);
+        Refresh();
+        e.Handled = true;
+    }
 
     private void EndInkPan(uint id)
     {
@@ -177,6 +284,8 @@ internal sealed partial class Workspace : IDisposable
     {
         if (_zoomWriting || _templateKind != null)
             return;
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse)
+            _penInRange = false;
         var point = e.GetCurrentPoint(_field);
         if (TryBeginPenErase(point, point.Position))
         {
@@ -184,11 +293,18 @@ internal sealed partial class Workspace : IDisposable
             e.Handled = true;
             return;
         }
-        if (FromRuler(e) || RulerIsActive || _penErasePointer != null)
+        if (FromRuler(e) || RulerIsActive || FromProtractor(e) || ProtractorIsActive || _penErasePointer != null)
             return;
+        if (!point.Properties.IsRightButtonPressed && TrySeekAudioAtPoint(point.Position))
+        {
+            e.Handled = true;
+            return;
+        }
         bool touch = e.Pointer.PointerDeviceType == PointerDeviceType.Touch;
         bool erases = _tool is Tool.Eraser or Tool.SegmentEraser;
-        if (!erases && point.Properties.IsRightButtonPressed)
+        if (touch && _settings?.Data.TouchWriteEnabled == true && _pens.ContainsKey(_tool) && _navigation.Count == 0 && !_penInRange)
+            return;
+        if (!erases && _tool != Tool.Lasso && point.Properties.IsRightButtonPressed)
             return;
         if (_wet || (touch && _penInRange))
             return;
@@ -201,6 +317,10 @@ internal sealed partial class Workspace : IDisposable
             if (_eraser != null)
                 return;
             _navigation[e.Pointer.PointerId] = point.Position;
+        }
+        else if (TryBeginObjectInteraction(e, point.Position))
+        {
+            return;
         }
         else if (_tool == Tool.Lasso && _selectionPointer == null)
         {
@@ -234,10 +354,12 @@ internal sealed partial class Workspace : IDisposable
             e.Handled = true;
             return;
         }
-        if (FromRuler(e) || RulerIsActive)
+        if (FromRuler(e) || RulerIsActive || FromProtractor(e) || ProtractorIsActive)
             return;
         uint id = e.Pointer.PointerId;
         var p = point.Position;
+        if (TryMoveObjectInteraction(id, p))
+            return;
         if (_selectionPointer == id)
         {
             MoveSelection(p);
@@ -292,8 +414,13 @@ internal sealed partial class Workspace : IDisposable
             e.Handled = true;
             return;
         }
-        if (FromRuler(e))
+        if (FromRuler(e) || FromProtractor(e))
             return;
+        if (TryEndObjectInteraction(e.Pointer.PointerId))
+        {
+            _field.ReleasePointerCapture(e.Pointer);
+            return;
+        }
         if (_selectionPointer == e.Pointer.PointerId)
         {
             EndSelection();
@@ -308,8 +435,7 @@ internal sealed partial class Workspace : IDisposable
             _eraser = null;
             _document.FinishErase();
             ScheduleFrame();
-            _undo.IsEnabled = _document.CanUndo;
-            _redo.IsEnabled = _document.CanRedo;
+            UpdateHistoryButtons();
             captured = true;
         }
         if (captured)
@@ -318,11 +444,19 @@ internal sealed partial class Workspace : IDisposable
 
     private void Wheel(object sender, PointerRoutedEventArgs e)
     {
-        if (FromRuler(e) || RulerIsActive || _wet || _zoomWriting || _templatePointer != null
+        if (FromRuler(e) || RulerIsActive || FromProtractor(e) || ProtractorIsActive || _wet || _zoomWriting || _templatePointer != null
             || _eraser != null || _penErasePointer != null)
             return;
         var p = e.GetCurrentPoint(_field);
-        Zoom(p.Position, Math.Pow(1.15, p.Properties.MouseWheelDelta / 120.0));
+        double delta = p.Properties.MouseWheelDelta;
+        if ((e.KeyModifiers & Windows.System.VirtualKeyModifiers.Control) != 0)
+            Zoom(p.Position, Math.Pow(1.12, delta / 120.0));
+        else if (p.Properties.IsHorizontalMouseWheel)
+            _x -= delta / 120.0 * 64.0;
+        else if ((e.KeyModifiers & Windows.System.VirtualKeyModifiers.Shift) != 0)
+            _x += delta / 120.0 * 64.0;
+        else
+            _y += delta / 120.0 * 64.0;
         ScheduleFrame();
         e.Handled = true;
     }
@@ -364,6 +498,12 @@ internal sealed partial class Workspace : IDisposable
         _wetTransform.TranslateX = offset.X;
         _wetTransform.TranslateY = offset.Y;
         _ink.RenderTransform = _wetTransform;
+        if (_wet)
+        {
+            _wetPreviewTransform.X = offset.X;
+            _wetPreviewTransform.Y = offset.Y;
+        }
+        UpdateWetInkOpacity();
         DrawOverlay();
         UpdateSearchHighlight();
         _tiles.Update(
@@ -373,21 +513,29 @@ internal sealed partial class Workspace : IDisposable
             w,
             h,
             _field.XamlRoot?.RasterizationScale ?? 1,
-            _paper == Paper.Oled,
+            IsDarkBoard,
             CurrentPageSize
         );
-        _undo.IsEnabled = _document.CanUndo;
-        _redo.IsEnabled = _document.CanRedo;
+        UpdateObjectVisuals();
+        UpdateCustomPaperTemplateVisuals();
+        UpdateHistoryButtons();
         UpdateRuler();
+        UpdateProtractor();
         UpdateFrameVisuals(w, h);
         UpdatePresentationVisuals();
         UpdateWritingZoom();
         DrawTemplateOverlay(w, h);
+        if (_tourOverlay != null)
+            PositionTourStep();
+        RefreshPresenterMirror();
     }
 
     public void Dispose()
     {
         CompositionTarget.Rendering -= OnFrame;
+        DisposeLivestream();
+        DisposeAudioSync();
+        DisposeAiServices();
         ShutdownCommands();
         CloseWritingZoom();
         _paperLayer.Dispose();

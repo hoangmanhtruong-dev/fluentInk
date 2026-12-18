@@ -19,8 +19,6 @@ public sealed class HandwritingSearchIndex
 {
     public sealed class Builder(HandwritingLanguage language) : IDisposable
     {
-        private VietnameseHandwritingModel? _vietnamese;
-
         public Task<HandwritingSearchEntry[]> IndexAsync(
             IReadOnlyList<InkStroke> strokes,
             CancellationToken cancellationToken
@@ -36,8 +34,8 @@ public sealed class HandwritingSearchIndex
                         string text;
                         if (language == HandwritingLanguage.Vietnamese)
                         {
-                            _vietnamese ??= new(HandwritingRecognizer.VietnameseModelDirectory);
-                            text = _vietnamese.Recognize(
+                            text = VietnameseModelCache.Recognize(
+                                HandwritingRecognizer.VietnameseModelDirectory,
                                 HandwritingRaster.Render(group, bounds, cancellationToken),
                                 cancellationToken
                             );
@@ -59,7 +57,7 @@ public sealed class HandwritingSearchIndex
                 cancellationToken
             );
 
-        public void Dispose() => _vietnamese?.Dispose();
+        public void Dispose() { }
     }
 
     public static string Normalize(string text) =>

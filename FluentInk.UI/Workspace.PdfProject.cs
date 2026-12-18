@@ -1,8 +1,8 @@
 using System.IO;
 using FluentInk.InkEngine;
 using FluentInk.PdfEngine;
+using FluentInk.UI.Services;
 using Microsoft.Win32;
-using Windows.UI.Xaml;
 
 namespace FluentInk.UI;
 
@@ -15,9 +15,15 @@ internal sealed partial class Workspace
 
     private void MarkPdfChanged(int strokes = 1)
     {
+        bool wasDirty = _pdfDirty;
         _pdfDirty = true;
         _pdfDraft.Changed(strokes);
         UpdatePdfPageStatus(_pdfPages[_pdfIndex]);
+        if (!wasDirty)
+        {
+            SetPdfTitle();
+            UpdateSessionBar();
+        }
     }
 
     private PdfProjectContent SnapshotPdf() =>
@@ -25,15 +31,23 @@ internal sealed partial class Workspace
             _pdfName,
             _pdfIndex,
             _pdfPages
-                .Select(p => new PdfProjectPage(
-                    p.SourceIndex,
-                    p.Size.Width,
-                    p.Size.Height,
-                    p.Bookmark,
-                    p.Ink?.CaptureStrokes() ?? []
-                ))
+                .Select(p =>
+                {
+                    var snap = p.Ink?.CaptureStrokes() as InkDocument.StrokeSnapshot;
+                    return new PdfProjectPage(
+                        p.SourceIndex,
+                        p.Size.Width,
+                        p.Size.Height,
+                        p.Bookmark,
+                        snap ?? p.Ink?.CaptureStrokes() ?? [],
+                        snap?.GetLayerIndices(),
+                        p.Rotation,
+                        p.Objects is { Count: > 0 } ? p.Objects.ToArray() : null
+                    );
+                })
                 .ToArray(),
-            _pdfLayers!.Capture()
+            _pdfLayers!.Capture(),
+            CaptureActiveAssets()
         );
 
     private async Task OpenPdfProject(string path, bool recovered = false)
@@ -66,8 +80,12 @@ internal sealed partial class Workspace
                 {
                     var page = new PdfSheet(entry.SourceIndex)
                     {
-                        Size = new(entry.Width, entry.Height),
+                        Rotation = entry.Rotation,
+                        BaseSize = entry.Rotation % 180 == 0
+                            ? new(entry.Width, entry.Height)
+                            : new(entry.Height, entry.Width),
                         Bookmark = entry.Bookmark,
+                        Objects = entry.Objects is { Count: > 0 } ? entry.Objects.ToList() : null,
                     };
                     if (entry.Strokes.Count > 0)
                     {
@@ -90,7 +108,8 @@ internal sealed partial class Workspace
                 content.SourceName,
                 recovered ? null : path,
                 asset,
-                layers
+                layers,
+                content.Assets
             );
             source = null;
             asset = null!;
@@ -135,14 +154,19 @@ internal sealed partial class Workspace
         RememberCurrentLocation();
         SetPdfTitle();
         _pdfDraft.Delete();
+        UpdateSessionBar();
+        ShowToast(Loc.T("Toast.Saved"), NoticeTone.Success);
+        RecordSuccessfulMilestone();
         return true;
     }
 
     private void SetPdfTitle(bool recovered = false)
     {
+        string prefix = _pdfDirty ? "● " : "";
         _window.Title =
-            (_pdfProjectPath == null ? _pdfName : Path.GetFileName(_pdfProjectPath))
-            + (_pdfProtection == null ? "" : " (Có PIN)")
+            prefix
+            + (_pdfProjectPath == null ? _pdfName : Path.GetFileName(_pdfProjectPath))
+            + (_pdfProtection == null ? "" : " (Có khóa)")
             + (recovered ? " (Bản nháp) · FluentInk" : " · FluentInk");
     }
 

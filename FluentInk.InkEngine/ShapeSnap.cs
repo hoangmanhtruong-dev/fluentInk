@@ -6,7 +6,9 @@ namespace FluentInk.InkEngine;
 public static class ShapeSnap
 {
     // Fit in world space using uniformly spaced samples so a pause cannot bias the fit.
-    public static Point[]? Fit(IReadOnlyList<Point> input)
+    public static Point[]? Fit(IReadOnlyList<Point> input) => Fit(input, linesOnly: false);
+
+    public static Point[]? Fit(IReadOnlyList<Point> input, bool linesOnly)
     {
         if (input.Count < 2)
             return null;
@@ -44,6 +46,17 @@ public static class ShapeSnap
             return null;
         var u = (tip - start) / length;
         var n = new Vector2(-u.Y, u.X);
+
+        // Straight line check first — also allowed in linesOnly mode.
+        if (
+            Vector2.Distance(start, p[^1]) > total * .89f
+            && p.Max(v => Math.Abs(Vector2.Dot(v - start, n))) < length * .085f
+        )
+            return Points([start, p[^1]]);
+
+        if (linesOnly)
+            return null;
+
         if (tipIndex > 25 && tipIndex < 89)
         {
             var tail = p.Skip(tipIndex).ToArray();
@@ -67,14 +80,9 @@ public static class ShapeSnap
                 ]);
             }
         }
-        if (
-            Vector2.Distance(start, p[^1]) > total * .89f
-            && p.Max(v => Math.Abs(Vector2.Dot(v - start, n))) < length * .085f
-        )
-            return Points([start, p[^1]]);
         if (Vector2.Distance(start, p[^1]) > length * .28f)
             return null;
-        // Minimum-area oriented box also supports tilted rectangles.
+        // Minimum-area oriented box also supports tilted rectangles & ellipses.
         float area = float.MaxValue;
         Matrix3x2 rotation = default;
         Vector2 low = default,
@@ -111,25 +119,104 @@ public static class ShapeSnap
         Vector2[] corners = [new(-1, -1), new(1, -1), new(1, 1), new(-1, 1), new(-1, -1)];
         if (boxError < .12 && corners.All(c => unit.Min(v => Vector2.Distance(c, v)) < .29))
             return Points(corners.Select(v => World(center + half * v)));
-        if (
-            unit.Average(v => Math.Abs(v.Length() - 1)) > .16
-            || Math.Max(half.X, half.Y) > 1.5 * Math.Min(half.X, half.Y)
-        )
+
+        // Triangle detection (before circle/ellipse).
+        if (TryFitTriangle(p, Math.Max(half.X, half.Y), out var triVertices))
+            return Points([triVertices[0], triVertices[1], triVertices[2], triVertices[0]]);
+
+        if (unit.Average(v => Math.Abs(v.Length() - 1)) > .16)
             return null;
-        float radius = (half.X + half.Y) / 2;
-        return Points(
-            Enumerable
-                .Range(0, 65)
-                .Select(i =>
-                    World(
-                        center
-                            + radius
-                                * new Vector2(
-                                    MathF.Cos(i * MathF.Tau / 64),
-                                    MathF.Sin(i * MathF.Tau / 64)
-                                )
+        float maxHalf = Math.Max(half.X, half.Y);
+        float minHalf = Math.Min(half.X, half.Y);
+        if (maxHalf <= 1.35f * minHalf)
+        {
+            float radius = (half.X + half.Y) / 2;
+            return Points(
+                Enumerable
+                    .Range(0, 65)
+                    .Select(i =>
+                        World(
+                            center
+                                + radius
+                                    * new Vector2(
+                                        MathF.Cos(i * MathF.Tau / 64),
+                                        MathF.Sin(i * MathF.Tau / 64)
+                                    )
+                        )
                     )
-                )
+            );
+        }
+        if (maxHalf <= 4.0f * minHalf)
+        {
+            return Points(
+                Enumerable
+                    .Range(0, 65)
+                    .Select(i =>
+                        World(
+                            center
+                                + new Vector2(
+                                    half.X * MathF.Cos(i * MathF.Tau / 64),
+                                    half.Y * MathF.Sin(i * MathF.Tau / 64)
+                                )
+                        )
+                    )
+            );
+        }
+        return null;
+    }
+
+    private static bool TryFitTriangle(Vector2[] p, float maxHalf, out Vector2[] vertices)
+    {
+        vertices = [];
+        if (maxHalf < 6)
+            return false;
+
+        Vector2 centroid = Vector2.Zero;
+        foreach (var v in p)
+            centroid += v;
+        centroid /= p.Length;
+
+        var v0 = p.MaxBy(v => Vector2.DistanceSquared(v, centroid));
+        var v1 = p.MaxBy(v => Vector2.DistanceSquared(v, v0));
+        var v2 = p.MaxBy(v => Math.Abs((v1.X - v0.X) * (v.Y - v0.Y) - (v1.Y - v0.Y) * (v.X - v0.X)));
+
+        float s01 = Vector2.Distance(v0, v1);
+        float s12 = Vector2.Distance(v1, v2);
+        float s20 = Vector2.Distance(v2, v0);
+        float minSide = Math.Min(s01, Math.Min(s12, s20));
+        float maxSide = Math.Max(s01, Math.Max(s12, s20));
+        if (minSide < maxSide * 0.25f)
+            return false;
+
+        float doubleArea = Math.Abs((v1.X - v0.X) * (v2.Y - v0.Y) - (v1.Y - v0.Y) * (v2.X - v0.X));
+        if (doubleArea < maxSide * minSide * 0.28f)
+            return false;
+
+        static float PointToSegmentDist(Vector2 pt, Vector2 a, Vector2 b)
+        {
+            var ab = b - a;
+            float lenSq = ab.LengthSquared();
+            if (lenSq < 1e-4f)
+                return Vector2.Distance(pt, a);
+            float t = Math.Clamp(Vector2.Dot(pt - a, ab) / lenSq, 0f, 1f);
+            return Vector2.Distance(pt, a + t * ab);
+        }
+
+        double avgEdgeDist = p.Average(pt =>
+            Math.Min(
+                PointToSegmentDist(pt, v0, v1),
+                Math.Min(PointToSegmentDist(pt, v1, v2), PointToSegmentDist(pt, v2, v0))
+            )
         );
+        if (avgEdgeDist > maxHalf * 0.145)
+            return false;
+
+        // Also ensure each edge has coverage along its midpoint so squares/circles aren't misclassified.
+        Vector2[] mids = [(v0 + v1) / 2, (v1 + v2) / 2, (v2 + v0) / 2];
+        if (!mids.All(m => p.Min(pt => Vector2.Distance(m, pt)) < maxSide * 0.24f))
+            return false;
+
+        vertices = [v0, v1, v2];
+        return true;
     }
 }

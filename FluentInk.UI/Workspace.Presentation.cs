@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using FluentInk.UI.Services;
 using Windows.Foundation;
 using Windows.UI;
 using Windows.UI.Xaml;
@@ -88,7 +89,7 @@ internal sealed partial class Workspace
         }
         if (!CanEdit)
             return;
-        if (!RequirePremium("Trình chiếu"))
+        if (!RequirePremium(Loc.T("Premium.FeatPresentation")))
             return;
 
         _editorCamera = (_zoom, _x, _y, _pdfIndex);
@@ -105,6 +106,9 @@ internal sealed partial class Workspace
         ClearSelection();
         CancelTemplate();
         CloseWritingZoom();
+        DismissQuickStart(persist: false);
+        CloseOnboarding(persist: false);
+        CloseTour(persist: false);
         _restoreHudAfterPresentation = _hud != null;
         StopHud();
         _navigation.Clear();
@@ -151,6 +155,7 @@ internal sealed partial class Workspace
         _presentationPdfPaneOpen = false;
         foreach (var control in _editorControls)
             control.Visibility = Visibility.Visible;
+        UpdateToolbarLayout(_field.ActualWidth);
         UpdatePdfNavigation();
         fullscreen.Restore();
         (_zoom, _x, _y) = (_editorCamera.Zoom, _editorCamera.X, _editorCamera.Y);
@@ -232,9 +237,9 @@ internal sealed partial class Workspace
         foreach (
             var (tool, label) in new[]
             {
-                (PresentationTool.Laser, "Laser (1)"),
-                (PresentationTool.Spotlight, "Spotlight (2)"),
-                (PresentationTool.FadingInk, "Mực 3 giây (3)"),
+                (PresentationTool.Laser, Loc.T("Present.Laser")),
+                (PresentationTool.Spotlight, Loc.T("Present.Spotlight")),
+                (PresentationTool.FadingInk, Loc.T("Present.FadingInk")),
             }
         )
         {
@@ -242,16 +247,16 @@ internal sealed partial class Workspace
             _presentationButtons.Add(tool, button);
             tools.Children.Add(button);
         }
-        tools.Children.Add(Button("Thoát (Esc)", null, ExitPresentation));
-        _presentationLayer.Children.Add(
-            Dock(tools, HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(12))
-        );
+        tools.Children.Add(Button(Loc.T("Present.Exit"), null, ExitPresentation));
+        var toolsDock = Dock(tools, HorizontalAlignment.Center, VerticalAlignment.Bottom, new Thickness(12));
+        toolsDock.RequestedTheme = _theme.XamlTheme;
+        _presentationLayer.Children.Add(toolsDock);
         if (InPdf || ActivePresentationFrame != null)
         {
             var pages = Row();
             if (InPdf)
-                pages.Children.Add(Button("Thanh trang PDF", "\uE8A9", TogglePdfPages));
-            pages.Children.Add(Button("Trang trước", "\uE76B", () => MovePresentationPage(-1)));
+                pages.Children.Add(Button(Loc.T("Present.PdfPages"), "\uE8A9", TogglePdfPages));
+            pages.Children.Add(Button(Loc.T("Present.PrevPage"), "\uE76B", () => MovePresentationPage(-1)));
             _presentationPage = new TextBlock
             {
                 VerticalAlignment = VerticalAlignment.Center,
@@ -259,10 +264,10 @@ internal sealed partial class Workspace
                 TextTrimming = TextTrimming.CharacterEllipsis,
             };
             pages.Children.Add(_presentationPage);
-            pages.Children.Add(Button("Trang sau", "\uE76C", () => MovePresentationPage(1)));
-            _presentationLayer.Children.Add(
-                Dock(pages, HorizontalAlignment.Right, VerticalAlignment.Top, new Thickness(12))
-            );
+            pages.Children.Add(Button(Loc.T("Present.NextPage"), "\uE76C", () => MovePresentationPage(1)));
+            var pagesDock = Dock(pages, HorizontalAlignment.Right, VerticalAlignment.Top, new Thickness(12));
+            pagesDock.RequestedTheme = _theme.XamlTheme;
+            _presentationLayer.Children.Add(pagesDock);
         }
         View.Children.Add(_presentationLayer);
     }
@@ -282,9 +287,7 @@ internal sealed partial class Workspace
         CancelPresentationPointer();
         _presentationTool = tool;
         foreach (var (item, button) in _presentationButtons)
-            button.Background = Brush(
-                item == tool ? Color.FromArgb(255, 178, 220, 209) : Colors.Transparent
-            );
+            button.Background = item == tool ? _theme.ActiveButton : Brush(Colors.Transparent);
         UpdatePresentationVisuals();
     }
 

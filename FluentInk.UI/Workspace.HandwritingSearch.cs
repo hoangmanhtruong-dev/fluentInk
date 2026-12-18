@@ -1,5 +1,7 @@
 using System.Runtime.CompilerServices;
 using FluentInk.InkEngine;
+using FluentInk.PdfEngine;
+using FluentInk.UI.Services;
 using Windows.Foundation;
 using Windows.System;
 using Windows.UI;
@@ -15,9 +17,11 @@ internal sealed partial class Workspace
 
     private sealed record InkSearchHit(
         InkSearchPage Page,
-        HandwritingSearchEntry Entry,
+        HandwritingSearchEntry? Entry,
         string Location,
-        HandwritingSearchMatch Match
+        HandwritingSearchMatch Match,
+        bool IsPdfText = false,
+        string? PdfSnippet = null
     );
 
     private sealed record CachedTranscript(
@@ -27,6 +31,9 @@ internal sealed partial class Workspace
         InkDocument,
         Dictionary<HandwritingLanguage, CachedTranscript>
     > _inkSearchCache = new();
+    private (string PdfPath, string[] Texts)? _pdfTextIndexCache;
+    private readonly DispatcherTimer _idleIndexTimer = new() { Interval = TimeSpan.FromSeconds(6) };
+    private CancellationTokenSource? _idleIndexCts;
     private HandwritingLanguage _searchLanguage = HandwritingLanguage.Vietnamese;
     private ContentDialog? _searchDialog;
     private Rect? _searchInkBounds;
@@ -45,12 +52,68 @@ internal sealed partial class Workspace
         var layer = new Canvas { IsHitTestVisible = false };
         layer.Children.Add(_searchHighlight);
         _field.Children.Add(layer);
+        _searchLanguage = Loc.CurrentLanguage == "vi"
+            ? HandwritingLanguage.Vietnamese
+            : HandwritingLanguage.English;
+        _idleIndexTimer.Tick += OnIdleIndexTick;
+    }
+
+    private void ScheduleIdleHandwritingIndex()
+    {
+        CancelIdleHandwritingIndex();
+        if (Presenting || _wet || _busy || _document.VisibleCount == 0 || _document.Count > 1500)
+            return;
+        _idleIndexTimer.Stop();
+        _idleIndexTimer.Start();
+    }
+
+    private void CancelIdleHandwritingIndex()
+    {
+        _idleIndexTimer.Stop();
+        if (_idleIndexCts != null)
+        {
+            try { _idleIndexCts.Cancel(); _idleIndexCts.Dispose(); } catch { }
+            _idleIndexCts = null;
+        }
+    }
+
+    private async void OnIdleIndexTick(object? sender, object e)
+    {
+        _idleIndexTimer.Stop();
+        if (Presenting || _wet || _busy || _document.VisibleCount == 0)
+            return;
+
+        var doc = _document;
+        var lang = Loc.CurrentLanguage == "vi" ? HandwritingLanguage.Vietnamese : _searchLanguage;
+        var cache = _inkSearchCache.GetOrCreateValue(doc);
+        var rev = (doc.Revision, doc.Layers.VisibilityRevision);
+        if (cache.TryGetValue(lang, out var existing) && existing.Revision == rev)
+            return;
+
+        _idleIndexCts = new CancellationTokenSource();
+        var ct = _idleIndexCts.Token;
+        try
+        {
+            var strokes = doc.All.Select(item => item.Value).ToArray();
+            if (strokes.Length == 0) return;
+            using var builder = new HandwritingSearchIndex.Builder(lang);
+            var entries = await builder.IndexAsync(strokes, ct);
+            if (!ct.IsCancellationRequested && doc.Revision == rev.Revision)
+                cache[lang] = new(rev, entries);
+        }
+        catch { }
+        finally
+        {
+            _idleIndexCts?.Dispose();
+            _idleIndexCts = null;
+        }
     }
 
     private async void ShowHandwritingSearch()
     {
         if (!CanEdit)
             return;
+        CancelIdleHandwritingIndex();
         await Run(async () =>
         {
             InkSearchPage[] pages =
@@ -63,14 +126,14 @@ internal sealed partial class Workspace
                 : _document.VisibleCount > 0 ? [new(_document, null)]
                 : [];
             using var cancellation = new CancellationTokenSource();
-            var query = new TextBox { Header = "Từ hoặc cụm từ", MaxLength = 200 };
+            var query = new TextBox { Header = Loc.T("Search.QueryHeader"), MaxLength = 200 };
             var language = new ComboBox
             {
-                Header = "Ngôn ngữ chữ viết",
-                ItemsSource = new[] { "Tiếng Việt (beta)", "English" },
+                Header = Loc.T("Search.LanguageHeader"),
+                ItemsSource = new[] { Loc.T("Search.LangVi"), Loc.T("Search.LangEn") },
                 SelectedIndex = (int)_searchLanguage,
             };
-            var submit = Button("Tìm", null, () => { });
+            var submit = Button(Loc.T("Search.SubmitBtn"), null, () => { });
             var options = Row();
             options.Children.Add(language);
             submit.VerticalAlignment = VerticalAlignment.Bottom;
@@ -80,27 +143,65 @@ internal sealed partial class Workspace
             {
                 TextWrapping = TextWrapping.Wrap,
                 MaxWidth = 420,
-                Text = "Tìm kiếm tiếng Việt đang thử nghiệm. Hãy đối chiếu kết quả có nhãn “Có thể sai dấu” với nét gốc.",
+                Text = Loc.T("Search.ViBetaHint"),
             };
-            void UpdateLanguageHint() =>
-                languageHint.Visibility = language.SelectedIndex == (int)HandwritingLanguage.Vietnamese
+            var downloadBar = new ProgressBar { Minimum = 0, Maximum = 1, Visibility = Visibility.Collapsed };
+            var downloadBtn = Button(Loc.T("Settings.OcrDownload"), null, () => { });
+            void UpdateLanguageHint()
+            {
+                bool vi = language.SelectedIndex == (int)HandwritingLanguage.Vietnamese;
+                languageHint.Visibility = vi ? Visibility.Visible : Visibility.Collapsed;
+                downloadBtn.Visibility = vi && !VietnameseModelManager.IsInstalled()
                     ? Visibility.Visible : Visibility.Collapsed;
+            }
             language.SelectionChanged += (_, _) => UpdateLanguageHint();
             UpdateLanguageHint();
             var list = new ListView { MaxHeight = 300, IsItemClickEnabled = true };
-            AutomationProperties.SetName(list, "Kết quả tìm chữ viết tay");
+            AutomationProperties.SetName(list, Loc.T("Search.ResultsName"));
             var panel = new StackPanel { Spacing = 8 };
             panel.Children.Add(query);
             panel.Children.Add(options);
             panel.Children.Add(languageHint);
+            panel.Children.Add(downloadBtn);
+            panel.Children.Add(downloadBar);
             panel.Children.Add(status);
             panel.Children.Add(list);
-            var dialog = new ContentDialog
+            var dialog = FeatureDialog(
+                Loc.T(InPdf ? "Search.TitlePdf" : "Search.TitleNotebook"),
+                Loc.T("Sub.HandwritingSearch"),
+                "\uE721",
+                Color.FromArgb(255, 0, 134, 120),
+                panel,
+                close: Loc.T("Common.Close"),
+                defaultButton: ContentDialogButton.Close,
+                minWidth: 460,
+                maxHeight: 520
+            );
+            downloadBtn.Click += async (_, _) =>
             {
-                XamlRoot = View.XamlRoot,
-                Title = InPdf ? "Tìm chữ viết tay trong PDF" : "Tìm chữ viết tay trong sổ",
-                Content = panel,
-                CloseButtonText = "Đóng",
+                downloadBtn.IsEnabled = submit.IsEnabled = false;
+                downloadBar.Visibility = Visibility.Visible;
+                try
+                {
+                    var progress = new Progress<(string FileName, double Fraction)>(p =>
+                    {
+                        downloadBar.Value = p.Fraction;
+                        status.Text = Loc.F("Settings.OcrDownloading", p.FileName, p.Fraction);
+                    });
+                    await VietnameseModelManager.DownloadAsync(progress, cancellation.Token);
+                    status.Text = Loc.T("Settings.OcrDone");
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    status.Text = ex.Message;
+                }
+                finally
+                {
+                    downloadBar.Visibility = Visibility.Collapsed;
+                    downloadBtn.IsEnabled = submit.IsEnabled = true;
+                    UpdateLanguageHint();
+                }
             };
             Task? search = null;
             InkSearchHit[] hits = [];
@@ -111,7 +212,7 @@ internal sealed partial class Workspace
                 var term = HandwritingSearchIndex.Normalize(query.Text);
                 if (term.Length == 0)
                 {
-                    status.Text = "Nhập từ hoặc cụm từ cần tìm.";
+                    status.Text = Loc.T("Search.EmptyPrompt");
                     query.Focus(FocusState.Programmatic);
                     return;
                 }
@@ -119,30 +220,36 @@ internal sealed partial class Workspace
                 submit.IsEnabled = query.IsEnabled = language.IsEnabled = false;
                 hits = [];
                 list.ItemsSource = null;
-                status.Text = "Đang tìm trên máy…";
+                status.Text = Loc.T("Search.Searching");
                 try
                 {
-                    hits = await FindHandwriting(
+                    var inkHits = await FindHandwriting(
                         pages,
                         _searchLanguage,
                         term,
                         status,
                         cancellation.Token
                     );
+                    var pdfTextHits = InPdf && _pdf != null
+                        ? await FindPdfTextHitsAsync(query.Text.Trim(), cancellation.Token)
+                        : [];
+
+                    hits = pdfTextHits.Concat(inkHits).ToArray();
                     cancellation.Token.ThrowIfCancellationRequested();
                     list.ItemsSource = hits.Select(hit => new TextBlock
                         {
-                            Text =
-                                hit.Match == HandwritingSearchMatch.PossibleDiacritics
-                                    ? $"{hit.Location} · Có thể sai dấu · {hit.Entry.Text}"
-                                    : $"{hit.Location} · {hit.Entry.Text}",
+                            Text = hit.IsPdfText
+                                ? $"[PDF] {hit.Location} · {hit.PdfSnippet}"
+                                : hit.Match == HandwritingSearchMatch.PossibleDiacritics
+                                    ? $"{hit.Location} · {Loc.T("Search.PossibleDiacritics")} · {hit.Entry?.Text}"
+                                    : $"{hit.Location} · {hit.Entry?.Text}",
                             TextWrapping = TextWrapping.Wrap,
                         })
                         .ToArray();
                     status.Text =
                         hits.Length == 0
-                            ? "Không tìm thấy cụm nét phù hợp."
-                            : $"{hits.Length:N0} kết quả";
+                            ? Loc.T("Search.NoResults")
+                            : Loc.F("Search.ResultCount", hits.Length);
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
                 catch (Exception ex)
@@ -208,6 +315,50 @@ internal sealed partial class Workspace
         });
     }
 
+    private async Task<InkSearchHit[]> FindPdfTextHitsAsync(string rawQuery, CancellationToken ct)
+    {
+        if (!InPdf || _pdf == null || string.IsNullOrWhiteSpace(rawQuery))
+            return [];
+
+        string pdfPath = _pdf.Path;
+        string[] pageTexts;
+        if (_pdfTextIndexCache is { } cached && string.Equals(cached.PdfPath, pdfPath, StringComparison.OrdinalIgnoreCase))
+        {
+            pageTexts = cached.Texts;
+        }
+        else
+        {
+            pageTexts = await Task.Run(() => PdfTextExtractor.ExtractAllPageTexts(pdfPath, ct), ct);
+            _pdfTextIndexCache = (pdfPath, pageTexts);
+        }
+
+        var results = new List<InkSearchHit>();
+        for (int p = 0; p < _pdfPages.Count; p++)
+        {
+            if (_pdfPages[p].SourceIndex is not { } srcIdx || srcIdx < 0 || srcIdx >= pageTexts.Length)
+                continue;
+            var text = pageTexts[srcIdx];
+            if (string.IsNullOrEmpty(text))
+                continue;
+            int idx = text.IndexOf(rawQuery, StringComparison.CurrentCultureIgnoreCase);
+            if (idx < 0)
+                continue;
+            int start = Math.Max(0, idx - 28);
+            int len = Math.Min(text.Length - start, rawQuery.Length + 64);
+            string snippet = (start > 0 ? "…" : "") + text.Substring(start, len).Trim() + (start + len < text.Length ? "…" : "");
+            var pageDoc = _pdfPages[p].Ink ?? _document;
+            results.Add(new InkSearchHit(
+                new InkSearchPage(pageDoc, p),
+                null,
+                Loc.F("Search.PageLabel", p + 1),
+                HandwritingSearchMatch.Exact,
+                IsPdfText: true,
+                PdfSnippet: snippet
+            ));
+        }
+        return results.ToArray();
+    }
+
     private async Task<InkSearchHit[]> FindHandwriting(
         InkSearchPage[] pages,
         HandwritingLanguage language,
@@ -228,8 +379,8 @@ internal sealed partial class Workspace
             if (!cache.TryGetValue(language, out var transcript) || transcript.Revision != revision)
             {
                 status.Text = page.PdfIndex is { } index
-                    ? $"Đang nhận dạng trang {index + 1} ({i + 1}/{pages.Length} trang có mực)…"
-                    : "Đang nhận dạng nét trong sổ…";
+                    ? Loc.F("Search.IndexingPdfPage", index + 1, i + 1, pages.Length)
+                    : Loc.T("Search.IndexingNotebook");
                 var entries = await builder.IndexAsync(
                     page.Ink.All.Select(item => item.Value).ToArray(),
                     cancellationToken
@@ -250,10 +401,10 @@ internal sealed partial class Workspace
     private string SearchLocation(InkSearchPage page, Rect bounds)
     {
         if (page.PdfIndex is { } index)
-            return $"Trang {index + 1}";
+            return Loc.F("Search.PageLabel", index + 1);
         var center = new Point(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2);
         return _frames.FirstOrDefault(frame => frame.Bounds.Contains(center))?.Name
-            ?? (_a4 ? "Trang A4" : "Canvas");
+            ?? (_a4 ? Loc.T("Page.A4") : "Canvas");
     }
 
     private async Task RevealHandwriting(InkSearchHit hit)
@@ -261,6 +412,13 @@ internal sealed partial class Workspace
         if (hit.Page.PdfIndex is { } index && index != _pdfIndex)
             DisplayPdfSheet(index, await ReadPdfSheet(_pdf!, _pdfPages[index]));
         ClearSelection();
+        if (hit.IsPdfText || hit.Entry == null)
+        {
+            FitPdf();
+            Refresh();
+            ShowToast(Loc.F("Search.JumpedToPdfPage", (hit.Page.PdfIndex ?? 0) + 1), NoticeTone.Info);
+            return;
+        }
         _searchInkBounds = hit.Entry.Bounds;
         var (left, top, width, height) = FrameViewport();
         if (InPdf && _pdfPaneOpen && width >= 360)

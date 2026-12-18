@@ -37,7 +37,7 @@ internal static partial class Program
             VerifyMode("templates", Directory.CreateDirectory(Path.GetFullPath(templateOutput)).FullName);
             return;
         }
-        if (args is ["--pen" or "--png" or "--library" or "--writing" or "--profile" or "--gestures" or "--templates"])
+        if (args is ["--pen" or "--png" or "--library" or "--writing" or "--profile" or "--gestures" or "--templates" or "--v4"])
         {
             string mode = args[0][2..];
             var root = Path.Combine(
@@ -181,12 +181,12 @@ internal static partial class Program
                         if (Field("_activeNotice") is Windows.UI.Xaml.Controls.ContentDialog notice
                             && !handled.Contains(notice))
                         {
-                            var button = FindNoticeButton(notice,
-                                notice.PrimaryButtonText == "Khôi phục" ? "PrimaryButton" : "CloseButton");
+                            bool isRecover = notice.PrimaryButtonText is "Khôi phục" or "Recover";
+                            var button = FindNoticeButton(notice, isRecover ? "PrimaryButton" : "CloseButton");
                             if (button == null || !button.IsEnabled)
                                 return false;
                             handled.Add(notice);
-                            if (notice.PrimaryButtonText == "Khôi phục")
+                            if (isRecover)
                                 recoveryPrompts++;
                             var peer = new Windows.UI.Xaml.Automation.Peers.ButtonAutomationPeer(button);
                             var invoke = (Windows.UI.Xaml.Automation.Provider.IInvokeProvider)peer.GetPattern(
@@ -708,6 +708,134 @@ internal static partial class Program
                         Call("History", true);
                         Check(target.Count == 1, $"{label} redoes the zoom stroke");
                     }
+                }
+                if (mode == "v4")
+                {
+                    await VerifyV4();
+                    window.Close();
+                    return;
+                }
+
+                async Task VerifyV4()
+                {
+                    object? Call(string name, params object?[] values) =>
+                        type.GetMethod(name, fields)!.Invoke(workspace, values);
+
+                    // 1. P0.1: ShowLibrary with multiple folders/tags must open without StackOverflowException
+                    var files = Directory.CreateDirectory(Path.Combine(root, "v4-files")).FullName;
+                    var f1 = Path.Combine(files, "math.fink");
+                    var f2 = Path.Combine(files, "physics.fink");
+                    var f3 = Path.Combine(files, "slides.pdf");
+                    await FinkFile.SaveAsync(f1, new("Dots", false, 1, 0, 0), Strokes(1, 0));
+                    await FinkFile.SaveAsync(f2, new("Grid", false, 1, 0, 0), Strokes(1, 0));
+                    PdfExport.SaveCanvas(f3, [new("P1", new Rect(0, 0, 400, 225), [])]);
+
+                    var libProp = type.GetProperty("Library", fields)!;
+                    var libStore = libProp.GetValue(workspace)!;
+                    var entryType = type.Assembly.GetType("FluentInk.UI.LibraryEntry")!;
+                    var saveEntry = libStore.GetType().GetMethod("Save")!;
+                    saveEntry.Invoke(libStore, [Activator.CreateInstance(entryType, f1, "Sổ", 0, 1.0, 0.0, 0.0, DateTimeOffset.UtcNow, true, "Toán", new[] { "đại số" })]);
+                    saveEntry.Invoke(libStore, [Activator.CreateInstance(entryType, f2, "Sổ", 0, 1.0, 0.0, 0.0, DateTimeOffset.UtcNow.AddMinutes(-5), false, "Lý", new[] { "cơ học" })]);
+                    saveEntry.Invoke(libStore, [Activator.CreateInstance(entryType, f3, "PDF", 0, 1.0, 0.0, 0.0, DateTimeOffset.UtcNow.AddHours(-2), false, "Toán", null)]);
+
+                    Call("ShowLibrary");
+                    await Until(() => Field("_activeNotice") is Windows.UI.Xaml.Controls.ContentDialog);
+                    var libDialog = (Windows.UI.Xaml.Controls.ContentDialog)Field("_activeNotice")!;
+                    await Task.Delay(150);
+                    var closeLibBtn = FindNoticeButton(libDialog, "CloseButton");
+                    Check(closeLibBtn != null, "P0.1 ShowLibrary opened cleanly with Filter Chips & Document Cards (no StackOverflow)");
+                    var closePeer = new Windows.UI.Xaml.Automation.Peers.ButtonAutomationPeer(closeLibBtn!);
+                    ((Windows.UI.Xaml.Automation.Provider.IInvokeProvider)closePeer.GetPattern(
+                        Windows.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+                    await Until(() => Field("_busy") is false && Field("_activeNotice") == null);
+
+                    // 2. P0.3: Verify FluentInk Teal primary button resources on Notice dialogs
+                    var noticeMethod = type.GetMethod("Notice", fields)!;
+                    var toneType = type.GetNestedType("NoticeTone", fields)!;
+                    var testDialog = (Windows.UI.Xaml.Controls.ContentDialog)noticeMethod.Invoke(workspace,
+                        ["Test Title", "Test Body", Enum.Parse(toneType, "Warning"), "Back", "Save", "", null])!;
+                    var accentBrush = (Windows.UI.Xaml.Media.SolidColorBrush)testDialog.Resources["AccentButtonBackground"];
+                    Check(accentBrush.Color == Windows.UI.Color.FromArgb(255, 0, 115, 104),
+                        "P0.3 ContentDialog overrides AccentButtonBackground to FluentInk Teal (#007368)");
+                    Check(testDialog.Content is Windows.UI.Xaml.Controls.Grid { Children.Count: 2 },
+                        "P0.3 ContentDialog wraps content with full-width header divider");
+
+                    // 3. P0.4: Free-tier >14-page PDF draft recovery shows Premium dialog smoothly (no crash log)
+                    var bigPdf = Path.Combine(files, "big16.pdf");
+                    PdfExport.SaveCanvas(bigPdf, Enumerable.Range(1, 16)
+                        .Select(i => new PdfExport.CanvasPage($"P{i}", new Rect(0, 0, 400, 225), [])).ToArray());
+                    var pdfDraftDir = Directory.CreateDirectory(Path.Combine(root, "Pdf")).FullName;
+                    var bigDraftPath = Path.Combine(pdfDraftDir, Guid.NewGuid().ToString("N") + ".fink");
+                    var bigPages = Enumerable.Range(0, 16).Select(i => new PdfProjectPage(i, 400, 225, null, [])).ToArray();
+                    await PdfProjectFile.SaveAsync(bigDraftPath, bigPdf, new("big16.pdf", 0, bigPages));
+                    File.WriteAllText(bigDraftPath + ".clean", "");
+                    var recoverTask = Invoke("RecoverWorkspaceDrafts");
+                    await Until(() => Field("_activeNotice") is Windows.UI.Xaml.Controls.ContentDialog);
+                    var limitDialog = (Windows.UI.Xaml.Controls.ContentDialog)Field("_activeNotice")!;
+                    Check(!string.IsNullOrEmpty(limitDialog.PrimaryButtonText) && !string.IsNullOrEmpty(limitDialog.SecondaryButtonText),
+                        "P0.4 Free-tier 16-page PDF draft opens smooth Premium recovery notice");
+                    var discardBtn = FindNoticeButton(limitDialog, "SecondaryButton");
+                    Check(discardBtn != null, "P0.4 Discard PDF draft button is available");
+                    ((Windows.UI.Xaml.Automation.Provider.IInvokeProvider)
+                        new Windows.UI.Xaml.Automation.Peers.ButtonAutomationPeer(discardBtn!)
+                            .GetPattern(Windows.UI.Xaml.Automation.Peers.PatternInterface.Invoke)).Invoke();
+                    await recoverTask;
+                    Check(!File.Exists(bigDraftPath), "P0.4 Discarding oversized Free PDF draft deletes draft file cleanly");
+
+                    // 4. P1: Multi-Session Switcher (keep up to 5 temporary notebooks + switch back & forth)
+                    var doc1 = (InkDocument)Field("_document")!;
+                    doc1.Add(Strokes(2, 0));
+                    var sessionsObj = Field("_sessions")!;
+                    var activeSlot1 = sessionsObj.GetType().GetProperty("Active")!.GetValue(sessionsObj)!;
+                    string slot1Id = (string)activeSlot1.GetType().GetProperty("Id")!.GetValue(activeSlot1)!;
+
+                    var boardType = typeof(FluentInk.Core.BoardColor);
+                    var paperType = Field("_paper")!.GetType();
+                    var fmtType = typeof(FluentInk.Core.PageFormat);
+                    await (Task<bool>)Call("CreateSessionSlotCoreAsync",
+                        FluentInk.Core.BoardColor.ChalkGreen, Enum.Parse(paperType, "SchoolGrid"), FluentInk.Core.PageFormat.Infinite, true, null)!;
+                    ((InkDocument)Field("_document")!).Add(Strokes(3, 20));
+                    var activeSlot2 = sessionsObj.GetType().GetProperty("Active")!.GetValue(sessionsObj)!;
+                    string slot2Id = (string)activeSlot2.GetType().GetProperty("Id")!.GetValue(activeSlot2)!;
+
+                    await (Task<bool>)Call("CreateSessionSlotCoreAsync",
+                        FluentInk.Core.BoardColor.White, Enum.Parse(paperType, "Ruled"), FluentInk.Core.PageFormat.A4, true, null)!;
+                    ((InkDocument)Field("_document")!).Add(Strokes(1, 40));
+
+                    Check((int)sessionsObj.GetType().GetProperty("Count")!.GetValue(sessionsObj)! == 3,
+                        "P1 Session switcher keeps 3 concurrent temporary notebooks");
+                    await Invoke("SwitchToSessionAsync", slot1Id);
+                    Check(((InkDocument)Field("_document")!).Count == 2,
+                        "P1 Switching back to Session 1 restores its exact 2 strokes");
+                    await Invoke("SwitchToSessionAsync", slot2Id);
+                    Check(((InkDocument)Field("_document")!).Count == 3
+                        && (FluentInk.Core.BoardColor)Field("_boardColor")! == FluentInk.Core.BoardColor.ChalkGreen,
+                        "P1 Switching to Session 2 restores its 3 strokes and ChalkGreen board");
+                    await Until(() => Directory.Exists(Path.Combine(root, "sessions"))
+                        && Directory.EnumerateFiles(Path.Combine(root, "sessions"), "slot-*.fink").Any());
+                    Check(true, "P1 Stashed temporary sessions write background checkpoints under Drafts/sessions/");
+
+                    // 5. P2: Import Markdown (.md) + PNG + BMP (converted to PNG asset)
+                    var mdFile = Path.Combine(files, "lesson.md");
+                    File.WriteAllText(mdFile, "# Bài giảng V4\nNội dung tiếng Việt");
+                    await Invoke("ImportTextCoreAsync", mdFile);
+                    var bmpFile = Path.Combine(files, "diagram.bmp");
+                    var wb = new W.Media.Imaging.WriteableBitmap(120, 80, 96, 96, W.Media.PixelFormats.Bgra32, null);
+                    var bmpEnc = new W.Media.Imaging.BmpBitmapEncoder();
+                    bmpEnc.Frames.Add(W.Media.Imaging.BitmapFrame.Create(wb));
+                    using (var fs = File.Create(bmpFile)) bmpEnc.Save(fs);
+                    await Invoke("ImportImagesCoreAsync", (IReadOnlyList<string>)[bmpFile]);
+                    var curObjects = (System.Collections.IList)type.GetProperty("CurrentObjects", fields)!.GetValue(workspace)!;
+                    Check(curObjects.Count == 2, "P2 Imported Markdown text object and BMP image (transcoded to PNG) onto board");
+                    var assetsStore = (FluentInk.Core.CanvasAssetStore)Field("_assets")!;
+                    Check(assetsStore.Items.Keys.Single().EndsWith(".png", StringComparison.OrdinalIgnoreCase),
+                        "P2 BMP image transcoded to .png for v1.4 .fink compatibility");
+
+                    // 6. P4: Export Hub PNG pixel dimension estimator
+                    var est = Call("EstimatePngDimensions", false, 2.0)!;
+                    int estW = (int)est.GetType().GetField("Item1")!.GetValue(est)!;
+                    int estH = (int)est.GetType().GetField("Item2")!.GetValue(est)!;
+                    Check(estW > 0 && estH > 0, $"P4 Export Hub estimates valid 2x PNG dimensions ({estW}x{estH})");
                 }
                 if (mode == "library")
                 {

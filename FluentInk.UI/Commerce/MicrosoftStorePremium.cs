@@ -8,6 +8,7 @@ namespace FluentInk.UI.Commerce;
 internal sealed class MicrosoftStorePremium : IPremiumStore, IDisposable
 {
     internal const string OfferToken = "fluentink-premium";
+    internal const string StoreProductId = "9N5DSXXFBNPN";
     private readonly StoreContext? _context;
 
     public event Action? LicenseChanged;
@@ -48,7 +49,7 @@ internal sealed class MicrosoftStorePremium : IPremiumStore, IDisposable
             if (license == null) return PremiumLicense.Unavailable;
             if (!license.IsActive) return PremiumLicense.NotOwned;
             // Durable entitlements are present in this collection only while valid.
-            return license.AddOnLicenses.Values.Any(l => l.InAppOfferToken == OfferToken)
+            return license.AddOnLicenses.Values.Any(l => l.IsActive && l.InAppOfferToken == OfferToken)
                 ? PremiumLicense.Owned : PremiumLicense.NotOwned;
         }
         catch (Exception ex)
@@ -98,6 +99,36 @@ internal sealed class MicrosoftStorePremium : IPremiumStore, IDisposable
         {
             Trace.TraceWarning("Store purchase: {0:X8}", ex.HResult);
             return StorePurchase.Unavailable;
+        }
+    }
+
+    public async Task<bool> RequestRateAndReviewAsync()
+    {
+        if (_context == null) return false;
+        try
+        {
+            var result = await _context.RequestRateAndReviewAppAsync();
+            return result.Status == StoreRateAndReviewStatus.Succeeded;
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Store review: {0:X8}", ex.HResult);
+            return false;
+        }
+    }
+
+    public static void OpenStoreReviewPage()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo($"ms-windows-store://review/?ProductId={StoreProductId}")
+            {
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning("Open store review: {0}", ex.Message);
         }
     }
 

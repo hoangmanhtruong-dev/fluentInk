@@ -160,21 +160,19 @@ internal sealed class TileLayer : IDisposable
                     node = _lru.AddLast(new Entry(key, _renderer.Value.CreateTile()));
                     _entries.Add(key, node);
                 }
-                _renderer.Value.Draw(
-                    node.Value.Tile,
-                    hits.OrderByDescending(s => s.Value.DrawingAttributes.DrawAsHighlighter)
-                        .ThenBy(s => s.Layer)
-                        .ThenBy(s => s.PaintOrder)
-                        .ThenBy(s => s.Order)
-                        .Select(s => s.Value)
-                        .ToArray(),
-                    x * size,
-                    y * size,
-                    (float)key.Density,
-                    dark
-                );
-                StrokeSubmissions += hits.Count;
-                node.Value.Dirty = false;
+                try
+                {
+                    DrawTile(node.Value, hits, x * size, y * size, (float)key.Density, dark);
+                }
+                catch (GraphicsDeviceLostException)
+                {
+                    foreach (var stale in _entries.Keys.ToArray())
+                        Drop(stale);
+                    _renderer.Value.ResetDevice();
+                    node = _lru.AddLast(new Entry(key, _renderer.Value.CreateTile()));
+                    _entries.Add(key, node);
+                    DrawTile(node.Value, hits, x * size, y * size, (float)key.Density, dark);
+                }
             }
             _lru.Remove(node);
             _lru.AddLast(node);
@@ -196,6 +194,32 @@ internal sealed class TileLayer : IDisposable
         _camera.ScaleX = _camera.ScaleY = zoom;
         _camera.TranslateX = tx;
         _camera.TranslateY = ty;
+    }
+
+    private void DrawTile(
+        Entry entry,
+        IReadOnlyList<FluentInk.Core.SpatialItem<Windows.UI.Input.Inking.InkStroke>> hits,
+        double x,
+        double y,
+        float density,
+        bool dark
+    )
+    {
+        _renderer.Value.Draw(
+            entry.Tile,
+            hits.OrderByDescending(s => s.Value.DrawingAttributes.DrawAsHighlighter)
+                .ThenBy(s => s.Layer)
+                .ThenBy(s => s.PaintOrder)
+                .ThenBy(s => s.Order)
+                .Select(s => s.Value)
+                .ToArray(),
+            x,
+            y,
+            density,
+            dark
+        );
+        StrokeSubmissions += hits.Count;
+        entry.Dirty = false;
     }
 
     public void Dispose()
